@@ -66,9 +66,10 @@ docker compose -f compose.yaml -f compose.local.yaml start
    ```sh
    docker compose -f compose.yaml -f compose.production.yaml up -d --build
    ```
-3. В HTTPS-блоке `server` nginx подключите [nginx.conf](nginx.conf) этого проекта по абсолютному пути. Проверьте список разрешённых адресов с учётом фактического расположения Bitrix, выполните `nginx -t` и перезагрузите конфигурацию после успешной проверки.
-4. В `local/php_interface/variables.php` проекта Terra задайте `CONTRACT_SERVICE_URL` со значением `https://terra-led.ru/api/service/contract/`, тот же токен, что в производственном `.env`, и ID группы Bitrix. Сохраните правила Terra, закрывающие прямой доступ к библиотеке формы.
-5. Проверьте доступ к API, работу формы и скачивание обоих шаблонов DOCX.
+3. В `local/php_interface/variables.php` проекта Terra задайте `CONTRACT_SERVICE_URL` со значением `http://127.0.0.1:18080`, тот же `CONTRACT_SERVICE_TOKEN`, что в производственном `.env`, и `CONTRACT_GROUP_ID` с ID группы Bitrix, которой разрешён доступ к форме. PHP-клиент обращается к контейнеру напрямую с того же хоста. Сохраните правила Terra, закрывающие прямой доступ к библиотеке формы.
+4. С хоста Bitrix проверьте доступ к API с общим токеном, работу формы и скачивание обоих шаблонов DOCX.
+
+Для удаления устаревшего маршрута `/api/service/contract/` требуется отдельное изменение конфигурации nginx на сервере администратором с правами root. [Порядок удаления](reference/production.md#legacy-nginx-route)
 
 ## Настройки сервиса
 
@@ -99,7 +100,7 @@ docker compose -f compose.yaml -f compose.production.yaml up -d
 - Сервис локально читает вставленный текст, файлы TXT в UTF-8 и Windows-1251, DOCX и текстовый слой PDF. Старые бинарные DOC читает утилита `antiword` с ограничением по времени, памяти и размеру вывода.
 - Изображения PNG и JPEG, а также страницы PDF без читаемого текстового слоя отправляются в Yandex Vision OCR. Для смешанного PDF сервис сохраняет порядок страниц и использует OCR только там, где он нужен. Допустимый размер файла — 8 МиБ, максимальная длина PDF — 100 страниц, из них не более пяти для OCR. Объём извлечённого текста ограничен 32 КиБ. [OCR изображений](https://aistudio.yandex.ru/ru/docs/vision/operations/ocr/text-detection-image), [OCR PDF](https://aistudio.yandex.ru/ru/docs/vision/operations/ocr/text-detection-pdf)
 - В запросе к модели передаётся извлечённый текст карточки. Модель по умолчанию — Alice AI LLM Flash. Сервис проверяет модель, статус завершения и соответствие ответа схеме JSON. Если результат не проходит проверку, сервис делает ещё одну попытку. Terra отмечает поля, которые нужно проверить. [Модели AI Studio](https://aistudio.yandex.ru/ru/docs/ai-studio/concepts/generation/models), [Структурированные ответы](https://aistudio.yandex.ru/ru/docs/ai-studio/operations/generation/completions-structured)
-- После чтения тела HTTP-запроса на обработку документа и обращения к Yandex отводится 48 секунд. На один вызов OCR отводится до 10 секунд, на одну попытку запроса к модели — до 14 секунд. nginx ждёт ответа сервиса до 65 секунд, PHP-клиент Terra ждёт до 70 секунд при извлечении и до 15 секунд при генерации DOCX.
+- После чтения тела HTTP-запроса на обработку документа и обращения к Yandex отводится 48 секунд. На один вызов OCR отводится до 10 секунд, на одну попытку запроса к модели — до 14 секунд. PHP-клиент Terra ждёт до 70 секунд при извлечении и до 15 секунд при генерации DOCX.
 - Сервис передаёт Yandex заголовок отключения логирования. Временные файлы хранятся на `tmpfs` внутри контейнера. [Отключение логирования в AI Studio](https://aistudio.yandex.ru/ru/docs/ai-studio/operations/disable-logging)
 
 ## Суточная квота

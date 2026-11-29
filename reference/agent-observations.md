@@ -9,3 +9,4 @@ the source and scope of any token or cost measurement. See [delegation guidance]
 | WSL development guidance | implementer | gpt-6.2-sol | low | One attempt; clarified local default | Patch check | unknown |
 | Russian operator README | implementer | gpt-6.2-sol | low | One attempt; deployment, configuration and usage guide | Links, Compose configuration and review | unknown |
 | Production readiness | researcher | gpt-6.2-sol | low | One read-only audit | Configuration checks and 30 offline tests | unknown |
+| Remove service nginx documentation | implementer | gpt-6.2-sol | low | One attempt; direct local integration guidance | Link checks | unknown |
