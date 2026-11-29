@@ -10,3 +10,7 @@ the source and scope of any token or cost measurement. See [delegation guidance]
 | Russian operator README | implementer | gpt-6.2-sol | low | One attempt; deployment, configuration and usage guide | Links, Compose configuration and review | unknown |
 | Production readiness | researcher | gpt-6.2-sol | low | One read-only audit | Configuration checks and 30 offline tests | unknown |
 | Remove service nginx documentation | implementer | gpt-6.2-sol | low | One attempt; direct local integration guidance | Link checks | unknown |
+| DaData and combined source | implementer | gpt-6.2-sol | low | Attempt interrupted by usage limit; staged work reviewed and continued | Tests after integration | unknown |
+| Reconciliation backend | implementer | gpt-6.2-sol | low | One attempt; implemented signed comparison and registry mapping | 46 tests | unknown |
+| Comparison form | implementer | gpt-6.2-sol | low | Two turns; built comparison UI and combined upload | PHP and JS fixture tests | unknown |
+| Model and DaData caching | implementer | gpt-6.2-sol | low | One attempt; bounded persistent caches, quota and concurrency | 56 tests and Docker build | unknown |

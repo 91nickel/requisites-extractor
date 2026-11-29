@@ -47,6 +47,14 @@ class DailyQuota:
         finally:
             db.close()
 
+    def available(self):
+        if not self.limit:
+            return True
+        with self.connection() as db:
+            day = self.clock().astimezone(MOSCOW).date().isoformat()
+            row = db.execute("SELECT count FROM quota WHERE day = ?", (day,)).fetchone()
+            return not row or row[0] < self.limit
+
     def take(self):
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -187,7 +195,7 @@ def open_journal(state=STATE):
     days = integer_setting("AUDIT_RETENTION_DAYS", 14, 1, 365)
     size = integer_setting("AUDIT_MAX_MIB", 256, 16, 2048) * 1024 * 1024
     return Journal(state / "audit", days, size,
-                   (os.getenv("CONTRACT_SERVICE_TOKEN"), os.getenv("YANDEX_API_KEY")))
+                   (os.getenv("CONTRACT_SERVICE_TOKEN"), os.getenv("YANDEX_API_KEY"), os.getenv("DADATA_API_KEY")))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 from base64 import b64decode
+from dataclasses import dataclass
 from datetime import date
 from io import BytesIO
 import json
@@ -115,13 +116,25 @@ def check_image(blob, expected):
         with Image.open(BytesIO(blob), formats=(expected,)) as img:
             img.load()
 
+@dataclass(frozen=True)
+class FileWithText:
+    file: str | tuple[str, bytes]
+    text: str
+
+
 def validate_source(source):
-    if not isinstance(source, dict):
+    if not isinstance(source, dict) or any(not isinstance(value, str) for value in source.values()):
         raise ValueError("Укажите текст или выберите файл.")
-    if set(source) == {"text"} and isinstance(source["text"], str):
+    if set(source) == {"text"}:
         return validate_text(source["text"].encode())
-    if set(source) != {"name", "mime", "base64"} or any(not isinstance(v, str) for v in source.values()):
+    if set(source) - {"text"} != {"name", "mime", "base64"}:
         raise ValueError("Укажите текст или выберите файл.")
+    text = validate_text(source["text"].encode()) if "text" in source else None
+    file = validate_file(source)
+    return FileWithText(file, text) if text is not None else file
+
+
+def validate_file(source):
     ext = PurePosixPath(source["name"]).suffix.lower()
     if ext not in MIME:
         raise ValueError("Допустимые форматы: TXT, DOC, DOCX, PDF, PNG и JPEG.")
@@ -230,6 +243,11 @@ def run_converter(command, directory, output_limit, deadline):
 
 
 def extract_text(source, recognize, deadline):
+    if isinstance(source, FileWithText):
+        file_text = extract_text(source.file, recognize, deadline)
+        if len(file_text.encode()) + len(source.text.encode()) > 2 * MAX_TEXT:
+            raise ValueError("Текст файла и дополнения вместе превышает 64 КБ.")
+        return f"Текст файла:\n{file_text}\n\nДополнительный текст пользователя:\n{source.text}"
     if isinstance(source, str):
         return source
     ext, blob = source

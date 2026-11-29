@@ -14,10 +14,12 @@ import unittest
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
-from audit import DailyQuota, Journal
+from audit import DailyQuota, Journal, open_journal
 from cloud import CloudError, YandexCloud
 from fields import AliceAdapter, COMMON, SPECIFIC
+from registry import DaDataRegistry
 from server import Handler
+from test_registry import API_KEY, DIRECTOR, INN, NAME as COMPANY, party, response
 
 TOKEN = "test-contract-service-secret"
 KEY = "test-yandex-api-secret"
@@ -41,6 +43,11 @@ class AuditTests(unittest.TestCase):
         handler.quota = self.quota
         handler.journal = self.journal
         handler.adapter = Mock()
+        def extract(kind, source, deadline, before_model):
+            before_model()
+            return handler.adapter.extract.return_value
+
+        handler.adapter.extract.side_effect = extract
         handler.reply = Mock()
         handler.path = action
         handler.headers = Message()
@@ -69,7 +76,11 @@ class AuditTests(unittest.TestCase):
 
     def test_failed_cloud_call_is_counted_and_does_not_reset_on_audit_clear(self):
         first = self.handler()
-        first.adapter.extract.side_effect = CloudError("Сбой тестового запроса.", 504)
+        def fail(kind, source, deadline, before_model):
+            before_model()
+            raise CloudError("Сбой тестового запроса.", 504)
+
+        first.adapter.extract.side_effect = fail
         self.assertEqual(504, self.post(first)[0])
         events = self.events()
         self.assertEqual({"source": "bitrix", "id": 42, "name": NAME}, events[0]["actor"])
@@ -108,7 +119,7 @@ class AuditTests(unittest.TestCase):
         handler = self.handler()
         with patch.object(self.quota, "take", side_effect=sqlite3.OperationalError):
             self.assertEqual(503, self.post(handler)[0])
-        handler.adapter.extract.assert_not_called()
+        handler.adapter.extract.assert_called_once()
         self.assertEqual(503, self.events()[-1]["status"])
 
     def test_audit_storage_failure_does_not_admit_request(self):
@@ -142,6 +153,60 @@ class AuditTests(unittest.TestCase):
         self.assertEqual("[redacted]", events[3]["body"])
         self.assertEqual(good, json.loads(events[4]["body"]))
         self.assertEqual(fields, events[5]["body"]["fields"])
+        self.assertFalse(self.quota.take())
+
+    def test_registry_response_uses_same_quota_and_redacts_api_key(self):
+        blob = b"Sample attachment"
+        upload = {"name": "source.txt", "mime": "text/plain", "base64": b64encode(blob).decode()}
+        supplemental = "Уточнение"
+        source = dict(upload, text=supplemental)
+        handler = self.handler(dict(kind="ooo", source=source))
+        cloud = YandexCloud("test-folder", KEY)
+        handler.adapter = AliceAdapter(cloud)
+        handler.registry = DaDataRegistry(API_KEY)
+        fields = dict.fromkeys(COMMON | SPECIFIC["ooo"], "")
+        fields.update(inn=INN)
+        completion = {"model": cloud.model, "choices": [
+            {"finish_reason": "stop", "message": {"content": json.dumps(fields)}},
+        ]}
+        candidate = party(name={"short_with_opf": f"{COMPANY} {API_KEY}"},
+                          unnecessary_data="Omit this response field")
+        with patch.dict(os.environ, {"DADATA_API_KEY": API_KEY}), \
+                patch.object(cloud, "post", return_value=completion) as model, \
+                patch("registry.subprocess.run", return_value=response(candidate)):
+            self.journal = handler.journal = open_journal(self.state)
+            status, payload = self.post(handler)
+        self.assertEqual(200, status)
+        self.assertNotIn("signer", payload["missing"])
+        self.assertEqual(DIRECTOR, payload["fields"]["signer"])
+        self.assertEqual("", payload["fields"]["authority_clause"])
+        self.assertEqual("", payload["fields"]["representative_genitive"])
+        self.assertEqual("found", payload["registry"]["status"])
+        prompt = model.call_args.args[1]["messages"][1]["content"]
+        self.assertIn(blob.decode(), prompt)
+        self.assertIn(supplemental, prompt)
+        events = self.events()
+        self.assertEqual(source, events[1]["body"]["source"])
+        self.assertEqual(prompt, events[2]["text"])
+        self.assertEqual("registry_request", events[3]["event"])
+        self.assertEqual({"query": INN, "type": "LEGAL", "branch_type": "MAIN", "count": 2}, events[3]["body"])
+        self.assertEqual("registry_response", events[4]["event"])
+        self.assertEqual(f"{COMPANY} [redacted]", events[4]["body"]["partner_name"])
+        self.assertNotIn(API_KEY, str(events))
+        self.assertEqual("Omit this response field",
+                         json.loads(events[4]["raw_body"])["suggestions"][0]["data"]["unnecessary_data"])
+        self.assertNotIn("comparison_token", events[5]["body"])
+        self.assertNotIn(payload["comparison_token"], str(events))
+        render_request = {"kind": "ooo", "fields": payload["fields"], "resolved_fields": [],
+                          "comparison_token": payload["comparison_token"]}
+        self.assertEqual(422, self.post(self.handler(render_request, "/render"))[0])
+        events = self.events()
+        result = [event for event in events if event["event"] == "request_body"
+                  and "resolved_fields" in event["body"]]
+        self.assertEqual(1, len(result))
+        self.assertEqual([], result[0]["body"]["resolved_fields"])
+        self.assertNotIn("comparison_token", str(events))
+        self.assertNotIn(payload["comparison_token"], str(events))
         self.assertFalse(self.quota.take())
 
     def test_configured_secret_is_not_saved_inside_a_base64_upload(self):

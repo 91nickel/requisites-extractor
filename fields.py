@@ -1,6 +1,7 @@
 from datetime import date
 import json
 import re
+from time import monotonic
 
 from audit import CURRENT_REQUEST
 from cloud import COMPLETIONS_PATH, CloudError, InvalidCloudResponse
@@ -13,9 +14,20 @@ SPECIFIC = {
     "ip": {"entrepreneur_name", "representation_clause", "ogrnip"},
 }
 OPTIONAL = {"phone", "partner_name", "tax_clause", "representation_clause"}
+# Bump when changing source extraction, the prompt, the schema or completion settings.
+EXTRACTION_VERSION = 1
 
 def inn_check(value, weights, index):
     return sum(int(n) * w for n, w in zip(value, weights)) % 11 % 10 == int(value[index])
+
+def valid_organization_inn(value):
+    return bool(re.fullmatch(r"[0-9]{10}", value)
+                and inn_check(value, (2, 4, 10, 3, 5, 9, 4, 6, 8), 9))
+
+def valid_entrepreneur_inn(value):
+    return bool(re.fullmatch(r"[0-9]{12}", value)
+                and inn_check(value, (7, 2, 4, 10, 3, 5, 9, 4, 6, 8), 10)
+                and inn_check(value, (3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8), 11))
 
 def bank_check(prefix, number):
     return sum(int(n) * (7, 1, 3)[i % 3] for i, n in enumerate(prefix + number)) % 10 == 0
@@ -38,12 +50,11 @@ def validate(kind, data):
         if val and (not re.fullmatch(pattern, val) or not rule(val)):
             errors[key] = "Проверьте формат и контрольные цифры."
     if kind == "ooo":
-        check("inn", r"[0-9]{10}", lambda s: inn_check(s, (2,4,10,3,5,9,4,6,8), 9))
+        check("inn", r"[0-9]{10}", valid_organization_inn)
         check("ogrn", r"[15][0-9]{12}", lambda s: int(s[:-1]) % 11 % 10 == int(s[-1]))
         check("kpp", r"[0-9]{4}[0-9A-Z]{2}[0-9]{3}")
     else:
-        check("inn", r"[0-9]{12}", lambda s: inn_check(s, (7,2,4,10,3,5,9,4,6,8), 10)
-              and inn_check(s, (3,7,2,4,10,3,5,9,4,6,8), 11))
+        check("inn", r"[0-9]{12}", valid_entrepreneur_inn)
         check("ogrnip", r"3[0-9]{14}", lambda s: int(s[:-1]) % 13 % 10 == int(s[-1]))
     check("bic", r"04[0-9]{7}", lambda s: s[2:] != "0000000")
     bic = values["bic"]
@@ -74,8 +85,8 @@ FIELD_DESCRIPTIONS = {
     "signer": "Указанные в документе ФИО подписанта для строки подписи",
     "full_name": "Полное наименование ООО",
     "partner_name": "Сокращённое наименование ООО",
-    "representative_genitive": "Должность и ФИО указанного представителя в родительном падеже",
-    "authority_clause": "Явно указанное основание полномочий представителя для текста договора",
+    "representative_genitive": "Известная должность и ФИО того же подписанта в родительном падеже после слов «в лице»",
+    "authority_clause": "Формулировка «действующего на основании …» или «действующей на основании …» с фактическими реквизитами основания",
     "kpp": "КПП контрагента",
     "ogrn": "ОГРН контрагента, только цифры",
     "entrepreneur_name": "ФИО индивидуального предпринимателя без префикса ИП",
@@ -95,7 +106,7 @@ class AliceAdapter:
     def __init__(self, cloud):
         self.cloud = cloud
 
-    def extract(self, kind, source, deadline):
+    def extract(self, kind, source, deadline, before_model=None):
         text = extract_text(source, self.cloud.recognize, deadline)
         audit = CURRENT_REQUEST.get()
         if audit is not None:
@@ -114,9 +125,24 @@ class AliceAdapter:
             "Используй лишь явно указанные данные этого контрагента. При отсутствии значения, "
             "неоднозначности, конфликте данных или сомнительном распознавании верни пустую строку. "
             "Не додумывай реквизиты, дату, подписанта, основание полномочий или налоговый режим. "
+            "Если файл и дополнительные сведения противоречат друг другу, не угадывай и оставь спорное поле пустым. "
             "Не исправляй цифры. Для полей из цифр можно убрать пробелы между цифрами. "
             "Верни один объект JSON с указанными ключами и строковыми значениями на одной строке каждое."
         )
+        if kind == "ooo":
+            instructions += (
+                " Явно указанный подписант имеет приоритет. Для него попробуй вернуть ФИО и известную "
+                "должность в родительном падеже без слов «в лице». В authority_clause запиши фактическое "
+                "основание, например «действующей на основании доверенности № 12». Если подписант в документе "
+                "не указан, но генеральный директор однозначно назван, укажи его подписантом, склони "
+                "его должность и ФИО и укажи «действующего на основании устава» или "
+                "«действующей на основании устава», если в документе нет другого "
+                "основания для него. Если основание другого подписанта не указано, оставь поле пустым."
+            )
+        if monotonic() >= deadline:
+            raise CloudError("Истекло время распознавания реквизитов.", 504)
+        if before_model is not None:
+            before_model()
         for attempt in range(2):
             prompt = instructions
             if attempt:

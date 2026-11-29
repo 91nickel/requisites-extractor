@@ -6,7 +6,7 @@ import os
 import subprocess
 from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
@@ -14,9 +14,12 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from zipfile import ZipFile
 
 from cloud import CloudError, YandexCloud
-from documents import MAX_OCR_PAGES, MIME, WORD, extract_text, render, validate_source
+from documents import MAX_OCR_PAGES, MAX_TEXT, MIME, WORD, extract_text, render, validate_source
 from fields import AliceAdapter, COMMON, SPECIFIC, validate
+from registry import DaDataRegistry
 from server import Handler
+from test_registry import API_KEY, DIRECTOR, INN, IP_INN, KPP, NAME, OGRN, OGRNIP, party
+from test_registry import response as registry_response
 
 
 TEXT = "Карточка испытательной организации"
@@ -78,6 +81,32 @@ class SourceTests(unittest.TestCase):
             with self.subTest(encoding=encoding):
                 self.assertEqual(TEXT, self.text(uploaded(".txt", TEXT.encode(encoding))))
 
+    def test_file_with_supplement_preserves_both_sources(self):
+        for ext, content, expected in (
+            (".txt", TEXT.encode("cp1251"), TEXT),
+            (".docx", document_xml(), "ИНН 0000"),
+            (".pdf", pdf(False), "Text layer"),
+        ):
+            with self.subTest(ext=ext):
+                source = dict(uploaded(ext, content), text="Дополнение карточки")
+                self.assertEqual(f"Текст файла:\n{expected}\n\nДополнительный текст пользователя:\nДополнение карточки",
+                                 self.text(source))
+
+    def test_file_with_supplement_rejects_invalid_sources_without_truncation(self):
+        file = uploaded(".txt", b"x" * MAX_TEXT)
+        accepted = self.text(dict(file, text="y" * MAX_TEXT))
+        self.assertIn("x" * MAX_TEXT, accepted)
+        self.assertTrue(accepted.endswith("y" * MAX_TEXT))
+        with self.assertRaisesRegex(ValueError, "32 КБ"):
+            self.text(dict(file, text="y" * (MAX_TEXT + 1)))
+        with self.assertRaisesRegex(ValueError, "64 КБ"):
+            self.text(dict(uploaded(".txt", "ф".encode("cp1251") * MAX_TEXT), text="Дополнение"))
+        for invalid in ("", " ", None, ["Дополнение"], "Текст\x00"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.text(dict(file, text=invalid))
+        with self.assertRaises(ValueError):
+            self.text(dict(uploaded(".docx", b"bad file"), text="Дополнение"))
+
     def test_word_table_and_fragments(self):
         self.assertEqual("ИНН 0000", self.text(uploaded(".docx", document_xml())))
 
@@ -97,6 +126,7 @@ class SourceTests(unittest.TestCase):
         with patch("documents.check_doc") as validator, patch("documents.subprocess.run", side_effect=simulate_converter):
             self.assertEqual(TEXT, self.text(source))
             validator.assert_called_once_with(b"test OLE bytes")
+            self.assertTrue(self.text(dict(source, text="Дополнение")).endswith("Дополнение"))
 
     def test_local_converter_timeout(self):
         with patch("documents.check_doc"), patch("documents.subprocess.run",
@@ -118,6 +148,10 @@ class SourceTests(unittest.TestCase):
                 self.assertEqual("/ocr/v1/recognizeText", path)
                 self.assertEqual(file_type, payload["mimeType"])
                 self.assertEqual(raw, b64decode(payload["content"]))
+                combined = validate_source(dict(uploaded(ext, raw), text="Дополнение"))
+                text = extract_text(combined, lambda *_: TEXT, monotonic() + 10)
+                self.assertIn(TEXT, text)
+                self.assertTrue(text.endswith("Дополнение"))
 
     def test_scanned_and_mixed_pdf(self):
         for scan_pages, expected in (((True,), TEXT), ((False, True, False), f"Text layer\n{TEXT}\nText layer")):
@@ -166,6 +200,9 @@ class AliceTests(unittest.TestCase):
         self.assertEqual(COMMON | SPECIFIC["ooo"], set(schema["required"]))
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(TEXT, payload["messages"][1]["content"])
+        self.assertIn("Явно указанный подписант имеет приоритет", payload["messages"][0]["content"])
+        self.assertIn("действующего на основании устава", payload["messages"][0]["content"])
+        self.assertIn("действующей на основании доверенности", payload["messages"][0]["content"])
 
     def test_alice_flash_accepts_folderless_response_model_uri(self):
         response = self.reply(model="gpt://aliceai-llm-flash/latest")
@@ -277,6 +314,113 @@ class RenderTests(unittest.TestCase):
 
 
 class ServiceTests(unittest.TestCase):
+    def request(self, action, payload, parsed=None, suggestions=None):
+        handler = Handler.__new__(Handler)
+        handler.path = action
+        handler.adapter = Mock()
+        handler.adapter.extract.return_value = parsed
+        handler.registry = DaDataRegistry(API_KEY if suggestions is not None else "")
+        handler.headers = Message()
+        handler.headers["Content-Type"] = "application/json"
+        handler.headers["Authorization"] = "Bearer fake-test-token"
+        body = json.dumps(payload).encode()
+        handler.headers["Content-Length"] = str(len(body))
+        handler.rfile = BytesIO(body)
+        with patch("server.TOKEN", "fake-test-token"), patch.object(handler, "reply") as reply, \
+                patch("registry.subprocess.run", return_value=registry_response(*(suggestions or []))):
+            handler.do_POST()
+        return reply.call_args.args
+
+    def test_signed_comparison_and_render(self):
+        parsed = dict.fromkeys(COMMON | SPECIFIC["ooo"], "")
+        parsed.update(contract_date="2026-11-29", inn=INN, ogrn=OGRN, kpp="123401002",
+                      address="Адрес из карточки", partner_name="  ооо  «учебное» ",
+                      email="office@example.test", bank_name="Учебный банк", bic="040000001",
+                      account="0" * 19 + "7", corr_account="0" * 20,
+                      signer="Подписант Учебный", representative_genitive="Подписанта Учебного",
+                      authority_clause="действующего на основании доверенности № 42")
+        status, comparison = self.request("/extract", {"kind": "ooo", "source": {"text": TEXT}},
+                                          parsed, [party()])
+        self.assertEqual(200, status)
+        self.assertEqual(parsed, comparison["parsed_fields"])
+        self.assertEqual(NAME, comparison["registry_fields"]["partner_name"])
+        self.assertEqual(DIRECTOR, comparison["registry_fields"]["signer"])
+        self.assertEqual({"address", "kpp", "signer"}, comparison["registry"]["conflicts"].keys())
+        self.assertEqual({"full_name"}, comparison["registry"]["filled"].keys())
+        fields = comparison["fields"]
+        self.assertEqual(parsed["authority_clause"], fields["authority_clause"])
+        self.assertEqual(parsed["signer"], fields["signer"])
+        self.assertEqual([], comparison["missing"])
+        self.assertEqual({}, comparison["errors"])
+
+        token = comparison["comparison_token"]
+        resolved = ["address", "kpp", "signer"]
+        final = {**fields, "kpp": KPP, "signer": "Исправленный Подписант"}
+        request = {"kind": "ooo", "fields": final, "comparison_token": token, "resolved_fields": resolved}
+        status, docx, mime = self.request("/render", request)
+        self.assertEqual(200, status)
+        self.assertEqual(MIME[".docx"], mime)
+        with ZipFile(BytesIO(docx)) as document:
+            xml = document.read("word/document.xml").decode()
+        for value in (final["address"], final["signer"], KPP, parsed["authority_clause"]):
+            self.assertIn(value, xml)
+
+        for partial, unresolved in (([], resolved), (["address", "kpp"], ["signer"])):
+            status, error = self.request("/render", {**request, "resolved_fields": partial})
+            self.assertEqual(422, status)
+            self.assertEqual(set(unresolved), error["errors"].keys())
+        status, error = self.request("/render", {**request, "fields": {**final, "signer": " "}})
+        self.assertEqual(422, status)
+        self.assertIn("signer", error["errors"])
+        status, error = self.request("/render", {**request, "fields": {**final, "kpp": "некорректный КПП"}})
+        self.assertEqual(422, status)
+        self.assertIn("kpp", error["errors"])
+
+        body, signature = token.split(".")
+        forged_body = b64encode(json.dumps({"kind": "ooo", "parsed_fields": {}, "registry_fields": {}}).encode()).decode()
+        wrong_signature = ("0" if signature[-1] != "0" else "1")
+        for tampered in (None, "bad token", forged_body + "." + signature, body + "." + signature[:-1] + wrong_signature):
+            with self.subTest(tampered=type(tampered)):
+                status, error = self.request("/render", {**request, "comparison_token": tampered})
+                self.assertEqual(422, status)
+                self.assertIn("Извлеките реквизиты повторно", error["error"])
+        for bad_resolved in (None, ["address", "kpp", "kpp"], ["address", "kpp", "partner_name"], [{}]):
+            status, error = self.request("/render", {**request, "resolved_fields": bad_resolved})
+            self.assertEqual(422, status)
+            self.assertIn("Неверный список", error["error"])
+        for incomplete in ({"comparison_token": token}, {"resolved_fields": resolved}):
+            self.assertEqual(422, self.request("/render", {"kind": "ooo", "fields": final, **incomplete})[0])
+        self.assertEqual(422, self.request("/render", {**request, "kind": "ip", "fields": {}})[0])
+        self.assertEqual(200, self.request("/render", {"kind": "ooo", "fields": final})[0])
+
+    def test_ip_registry_locality_is_available_and_contract_address_still_required(self):
+        parsed = dict.fromkeys(COMMON | SPECIFIC["ip"], "")
+        parsed.update(contract_date="2026-11-29", inn=IP_INN,
+                      email="office@example.test", bank_name="Учебный банк", bic="040000001",
+                      account="0" * 19 + "7", corr_account="0" * 20, signer="Тестова Мира")
+        candidate = {"data": {"inn": IP_INN, "type": "INDIVIDUAL", "state": {"status": "ACTIVE"},
+                              "fio": {"surname": "Тестова", "name": "Мира"}, "ogrn": OGRNIP,
+                              "address": {"value": "г. Учебный"}}}
+        source = {"kind": "ip", "source": {"text": TEXT}}
+        status, absent = self.request("/extract", source, parsed)
+        self.assertEqual(200, status)
+        self.assertEqual("not_configured", absent["registry"]["status"])
+        self.assertEqual(parsed, absent["parsed_fields"])
+
+        status, result = self.request("/extract", source, parsed, [candidate])
+        self.assertEqual(200, status)
+        self.assertEqual("г. Учебный", result["registry_fields"]["address"])
+        self.assertEqual({"entrepreneur_name", "ogrnip"}, result["registry"]["filled"].keys())
+        self.assertEqual({}, result["registry"]["conflicts"])
+        self.assertEqual(["address"], result["missing"])
+        render_request = {"kind": "ip", "fields": result["fields"],
+                          "comparison_token": result["comparison_token"], "resolved_fields": []}
+        status, error = self.request("/render", render_request)
+        self.assertEqual(422, status)
+        self.assertEqual(["address"], error["missing"])
+        render_request["fields"]["address"] = "г. Учебный, ул. Тестовая, д. 9"
+        self.assertEqual(200, self.request("/render", render_request)[0])
+
     def test_handler_exposes_schema_and_safe_failure(self):
         cloud = YandexCloud("test-folder", "key-for-test")
         handler = Handler.__new__(Handler)
@@ -297,9 +441,13 @@ class ServiceTests(unittest.TestCase):
                 handler.do_POST()
             status, payload = reply.call_args.args
             self.assertEqual(200, status)
-            self.assertEqual({"mode", "fields", "missing", "errors"}, payload.keys())
+            self.assertEqual({"mode", "fields", "missing", "errors", "registry", "comparison_token",
+                              "parsed_fields", "registry_fields"}, payload.keys())
+            self.assertEqual("skipped", payload["registry"]["status"])
             self.assertEqual("yandex", payload["mode"])
             self.assertEqual(fields, payload["fields"])
+            self.assertEqual(fields, payload["parsed_fields"])
+            self.assertEqual({}, payload["registry_fields"])
 
             handler.rfile = BytesIO(body)
             message = "Истекло время ожидания Яндекс."

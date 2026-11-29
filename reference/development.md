@@ -10,7 +10,9 @@ check both callers and preserve the JSON schema and the editable review step in 
 | [documents.py](../documents.py) | Validate uploaded documents, extract source text, and render DOCX. Preserve both [templates](../templates/). |
 | [fields.py](../fields.py) | Validate contract fields and adapt Alice AI LLM Flash extraction responses. Preserve field validation. |
 | [cloud.py](../cloud.py) | Send Yandex Vision OCR and Alice AI LLM Flash requests. |
+| [registry.py](../registry.py) | Look up ООО and ИП fields in DaData after extraction, within the same deadline. |
 | [audit.py](../audit.py) | Persist the daily quota and request journal. |
+| [result_cache.py](../result_cache.py) | Bound and persist the independent model and DaData caches. |
 
 Development is local by default. Follow [the README's setup instructions](../README.md#локальный-запуск)
 from WSL, then run

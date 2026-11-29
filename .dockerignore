@@ -6,6 +6,8 @@
 !fields.py
 !cloud.py
 !audit.py
+!registry.py
+!result_cache.py
 !templates/
 !templates/ip.docx
 !templates/ooo.docx

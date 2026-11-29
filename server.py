@@ -1,6 +1,7 @@
-from base64 import b64decode
+from base64 import b64decode, urlsafe_b64encode
 from binascii import Error as Base64Error
-from hmac import compare_digest
+from hashlib import sha256
+from hmac import compare_digest, digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -14,13 +15,56 @@ from uuid import uuid4
 from audit import (AuditUnavailable, CURRENT_REQUEST, DailyQuota, RequestAudit, STATE,
                    document_body, integer_setting, open_journal)
 from cloud import CloudError, YandexCloud
-from documents import MAX_FILE, MIME, render, validate_source
-from fields import AliceAdapter, COMMON, SPECIFIC, validate
+from documents import FileWithText, MAX_FILE, MAX_TEXT, MIME, render, validate_source
+from fields import AliceAdapter, COMMON, EXTRACTION_VERSION, SPECIFIC, validate
+from registry import DaDataRegistry, compare_fields
+from result_cache import CacheWaitExpired, cache_key, open_cache
 
-MAX_REQUEST = 4 * ((MAX_FILE + 2) // 3) + 16384
+MAX_REQUEST = 4 * ((MAX_FILE + 2) // 3) + 6 * MAX_TEXT + 16384
+MAX_RENDER_REQUEST = 256 * 1024
 TOKEN = os.environ.get("CONTRACT_SERVICE_TOKEN", "")
 SLOTS = BoundedSemaphore(8)
 UNAVAILABLE = {"error": "Сервис договоров временно недоступен. Повторите попытку позже."}
+
+
+def comparison_signature(body):
+    return digest(TOKEN.encode(), b"contract-comparison-v1\0" + body, "sha256").hex()
+
+
+def sign_comparison(kind, parsed_fields, registry_fields):
+    state = {"kind": kind, "parsed_fields": parsed_fields, "registry_fields": registry_fields,
+             "nonce": uuid4().hex}
+    body = urlsafe_b64encode(json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+                             .encode("utf-8", errors="backslashreplace"))
+    return body.decode("ascii") + "." + comparison_signature(body)
+
+
+def verify_comparison(kind, token):
+    invalid = "Данные сверки недействительны. Извлеките реквизиты повторно."
+    if not isinstance(token, str) or not token.isascii():
+        raise ValueError(invalid)
+    body, _, signature = token.partition(".")
+    if not compare_digest(signature, comparison_signature(body.encode("ascii"))):
+        raise ValueError(invalid)
+    state = json.loads(b64decode(body, altchars=b"-_", validate=True))
+    if state["kind"] != kind:
+        raise ValueError(invalid)
+    return compare_fields(state["parsed_fields"], state["registry_fields"])
+
+
+def model_cache_key(kind, model, source, submitted):
+    if "base64" not in submitted:
+        return cache_key(EXTRACTION_VERSION, kind, model, "text", source)
+    file = source.file if isinstance(source, FileWithText) else source
+    extra = source.text if isinstance(source, FileWithText) else None
+    # TXT validates into normalized text. Include its original bytes as for other uploads.
+    ext, blob = file if isinstance(file, tuple) else (".txt", b64decode(submitted["base64"], validate=True))
+    return cache_key(EXTRACTION_VERSION, kind, model, "file", ext, sha256(blob).hexdigest(), extra)
+
+
+def complete_model_payload(kind, fields):
+    return (isinstance(fields, dict) and fields.keys() == COMMON | SPECIFIC[kind]
+            and all(isinstance(value, str) for value in fields.values()))
 
 
 def actor(headers):
@@ -53,8 +97,10 @@ def audited_payload(kind, name, value):
 
 class Handler(BaseHTTPRequestHandler):
     adapter = None
+    registry = DaDataRegistry()
     journal = None
     quota = None
+    model_cache = None
     request_id = None
     document_has_secret = False
 
@@ -102,6 +148,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = data
                 if mime == MIME[".docx"]:
                     body = {"file_omitted": "configured_secret"} if self.document_has_secret else document_body(data)
+                elif "comparison_token" in data:
+                    body = {key: value for key, value in data.items() if key != "comparison_token"}
                 audit.write("result", status=status, mime=mime, body=body)
         except AuditUnavailable:
             print("Contract audit write failed.", file=sys.stderr)
@@ -124,6 +172,28 @@ class Handler(BaseHTTPRequestHandler):
     def action(self):
         return self.path if self.path in ("/extract", "/render") else "unknown"
 
+    @staticmethod
+    def check_quota(available):
+        if not available:
+            raise CloudError("Суточный лимит запросов на извлечение исчерпан. "
+                             "Повторите после полуночи по Москве.", 429)
+
+    def admit_model(self):
+        self.check_quota(self.quota.take())
+
+    def model_fields(self, kind, source, submitted, deadline):
+        def load():
+            if self.quota is None:
+                return self.adapter.extract(kind, source, deadline)
+            self.check_quota(self.quota.available())
+            return self.adapter.extract(kind, source, deadline, before_model=self.admit_model)
+
+        if self.model_cache is None:
+            return load()
+        key = model_cache_key(kind, self.adapter.cloud.model, source, submitted)
+        return self.model_cache.get_or_create(key, deadline, load,
+                                              lambda value: complete_model_payload(kind, value))
+
     def process(self, audit, mime):
         if self.path not in ("/extract", "/render"):
             return 404, {"error": "Действие не найдено."}, mime
@@ -133,7 +203,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0]):
             return 400, {"error": "Неверный размер запроса."}, mime
         length = int(lengths[0])
-        if not 0 < length <= (MAX_REQUEST if self.path == "/extract" else 65536):
+        if not 0 < length <= (MAX_REQUEST if self.path == "/extract" else MAX_RENDER_REQUEST):
             return 413, {"error": "Превышен размер запроса."}, mime
         try:
             data = bytearray()
@@ -147,22 +217,53 @@ class Handler(BaseHTTPRequestHandler):
                 data.extend(piece)
             payload = json.loads(data)
             name = "source" if self.path == "/extract" else "fields"
-            if (not isinstance(payload, dict) or set(payload) != {"kind", name}
+            shapes = [{"kind", name}]
+            if name == "fields":
+                shapes.append({"kind", name, "comparison_token", "resolved_fields"})
+            if (not isinstance(payload, dict) or set(payload) not in shapes
                     or not isinstance(payload["kind"], str) or payload["kind"] not in SPECIFIC):
                 raise ValueError("Неверный формат запроса.")
             kind = payload["kind"]
             if audit:
-                audit.request_body(audited_payload(kind, name, payload[name]))
+                request_body = audited_payload(kind, name, payload[name])
+                resolved = payload.get("resolved_fields")
+                if isinstance(resolved, list):
+                    request_body["resolved_fields"] = sorted(
+                        {key for key in resolved if isinstance(key, str) and key in COMMON | SPECIFIC[kind]})
+                audit.request_body(request_body)
             if name == "source":
                 extraction_deadline = monotonic() + 48
                 source = validate_source(payload["source"])
-                if self.quota is not None and not self.quota.take():
-                    return 429, {"error": "Суточный лимит запросов на извлечение исчерпан. "
-                                          "Повторите после полуночи по Москве."}, mime
-                fields, missing, errors = validate(kind, self.adapter.extract(kind, source, extraction_deadline))
-                return 200, dict(mode="yandex", fields=fields, missing=missing, errors=errors), mime
+                parsed_fields = self.model_fields(kind, source, payload["source"], extraction_deadline)
+                fields, missing, errors = validate(kind, parsed_fields)
+                registry_fields, registry = self.registry.enrich(kind, fields, extraction_deadline)
+                registry["conflicts"] = compare_fields(parsed_fields, registry_fields)
+                registry["filled"] = {
+                    key: value for key, value in registry_fields.items()
+                    if not fields.get(key) and (kind, key) != ("ip", "address")
+                }
+                if registry["filled"]:
+                    fields, missing, errors = validate(kind, {**fields, **registry["filled"]})
+                return 200, dict(mode="yandex", fields=fields, missing=missing, errors=errors,
+                                 parsed_fields=parsed_fields, registry_fields=registry_fields,
+                                 comparison_token=sign_comparison(kind, parsed_fields, registry_fields),
+                                 registry=registry), mime
             else:
                 fields, missing, errors = validate(kind, payload["fields"])
+                if "comparison_token" in payload:
+                    conflicts = verify_comparison(kind, payload["comparison_token"])
+                    resolved = payload["resolved_fields"]
+                    if (not isinstance(resolved, list)
+                            or any(not isinstance(key, str) or key not in conflicts for key in resolved)
+                            or len(resolved) != len(set(resolved))):
+                        raise ValueError("Неверный список подтверждённых расхождений.")
+                    unresolved = {
+                        key: "Выберите значение для договора или введите его вручную."
+                        for key in conflicts if key not in resolved or not fields[key]
+                    }
+                    if unresolved:
+                        return 422, dict(error="Подтвердите все расхождения перед скачиванием договора.",
+                                         missing=missing, errors={**errors, **unresolved}), mime
                 if missing or errors:
                     return 422, dict(missing=missing, errors=errors), mime
                 if audit:
@@ -179,8 +280,10 @@ class Handler(BaseHTTPRequestHandler):
             return 422, {"error": str(exc)}, mime
         except AuditUnavailable:
             raise
-        except sqlite3.Error:
-            print("Contract quota storage failed.", file=sys.stderr)
+        except CacheWaitExpired:
+            return 504, {"error": "Истекло время ожидания распознавания реквизитов."}, mime
+        except (OSError, sqlite3.Error):
+            print("Contract state storage failed.", file=sys.stderr)
             return 503, UNAVAILABLE, mime
         except Exception:
             return 500, {"error": "Ошибка формирования договора."}, mime
@@ -202,12 +305,13 @@ class Server(ThreadingHTTPServer):
         finally:
             SLOTS.release()
 
-def maintain_journal(journal, stop):
+def maintain_state(stores, stop):
     while not stop.wait(3600):
-        try:
-            journal.clean()
-        except OSError:
-            print("Contract audit cleanup failed.", file=sys.stderr)
+        for store in stores:
+            try:
+                store.clean()
+            except (OSError, CacheWaitExpired):
+                print("Contract state cleanup failed.", file=sys.stderr)
 
 
 if __name__ == "__main__":
@@ -216,16 +320,21 @@ if __name__ == "__main__":
     os.umask(0o077)
     try:
         Handler.adapter = AliceAdapter(YandexCloud.from_env())
+        Handler.registry = DaDataRegistry.from_env()
         Handler.journal = open_journal()
-        Handler.journal.clean()
+        Handler.model_cache = open_cache("model")
+        Handler.registry.cache = open_cache("dadata")
+        stores = (Handler.journal, Handler.model_cache, Handler.registry.cache)
+        for store in stores:
+            store.clean()
         limit = integer_setting("DAILY_REQUEST_LIMIT", 0, 0, 9999999999)
         Handler.quota = DailyQuota(STATE / "quota.sqlite3", limit)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, CacheWaitExpired):
         raise SystemExit("Contract state storage is unavailable.") from None
     stop = Event()
-    Thread(target=maintain_journal, args=(Handler.journal, stop), daemon=True).start()
+    Thread(target=maintain_state, args=(stores, stop), daemon=True).start()
     try:
         with Server(("0.0.0.0", 8080), Handler) as server:
             server.serve_forever()
