@@ -221,7 +221,8 @@ class ExtractionCacheTests(unittest.TestCase):
             status, result = self.request()
         self.assertEqual(200, status)
         self.assertEqual("found", result["registry"]["status"])
-        self.assertEqual("no_suggestions", result["derivation"]["status"])
+        self.assertEqual("applied", result["derivation"]["status"])
+        self.assertEqual("действующего на основании устава", result["fields"]["authority_clause"])
         self.assertEqual(2, registry.call_count)
         self.assertEqual(2, model.call_count)
         take.assert_called_once()
@@ -416,6 +417,70 @@ class ExtractionCacheTests(unittest.TestCase):
             self.assertEqual(200, self.request({"text": card})[0])
         self.assertEqual(2, model.call_count)
         take.assert_called_once()
+
+    def test_bare_genitive_registry_director_is_completed_with_position(self):
+        parsed = dict.fromkeys(extraction_keys("ooo"), "")
+        parsed.update(inn=INN, director=DIRECTOR)
+
+        def completion(path, payload, deadline, timeout):
+            schema = payload["response_format"]["json_schema"]
+            if schema["name"] == "contract_fields":
+                return self.answer(payload, parsed)
+            self.assertIn("representative_genitive", schema["schema"]["required"])
+            values = dict.fromkeys(schema["schema"]["required"], "")
+            values["representative_genitive"] = "Тестова Мира Учебного"
+            return self.answer(payload, values)
+
+        with patch("registry.subprocess.run", return_value=response(party())), \
+                patch.object(self.cloud, "post", side_effect=completion):
+            status, result = self.request()
+        self.assertEqual(200, status)
+        self.assertEqual("applied", result["derivation"]["status"])
+        expected = "генерального директора Тестова Мира Учебного"
+        self.assertEqual(expected, result["derived_fields"]["representative_genitive"])
+        self.assertEqual("действующего на основании устава", result["derived_fields"]["authority_clause"])
+        self.assertEqual(DIRECTOR, result["fields"]["signer"])
+        self.assertEqual(expected, result["fields"]["representative_genitive"])
+        self.assertEqual("действующего на основании устава", result["fields"]["authority_clause"])
+        self.assertNotIn("representative_genitive", result["missing"])
+        self.assertNotIn("authority_clause", result["missing"])
+
+    def test_female_director_receives_feminine_charter_clause(self):
+        director = "Тестова Анна Ивановна"
+        parsed = dict.fromkeys(extraction_keys("ooo"), "")
+        parsed.update(director=director)
+
+        def completion(path, payload, deadline, timeout):
+            schema = payload["response_format"]["json_schema"]
+            if schema["name"] == "contract_fields":
+                return self.answer(payload, parsed)
+            values = dict.fromkeys(schema["schema"]["required"], "")
+            values.update(signer=director, representative_genitive="Тестовой Анны Ивановны")
+            return self.answer(payload, values)
+
+        with patch.object(self.cloud, "post", side_effect=completion):
+            status, result = self.request()
+        self.assertEqual(200, status)
+        self.assertEqual("applied", result["derivation"]["status"])
+        self.assertEqual("генерального директора Тестовой Анны Ивановны",
+                         result["fields"]["representative_genitive"])
+        self.assertEqual("действующей на основании устава", result["fields"]["authority_clause"])
+
+    def test_explicit_director_signer_receives_charter_clause(self):
+        parsed = dict.fromkeys(extraction_keys("ooo"), "")
+        parsed.update(signer=DIRECTOR, director=DIRECTOR)
+
+        def completion(path, payload, deadline, timeout):
+            schema = payload["response_format"]["json_schema"]
+            if schema["name"] == "contract_fields":
+                return self.answer(payload, parsed)
+            return self.answer(payload, dict.fromkeys(schema["schema"]["required"], ""))
+
+        with patch.object(self.cloud, "post", side_effect=completion):
+            status, result = self.request()
+        self.assertEqual(200, status)
+        self.assertEqual("действующего на основании устава", result["fields"]["authority_clause"])
+        self.assertEqual(DIRECTOR, result["fields"]["signer"])
 
     def test_document_director_does_not_replace_explicit_signer_by_proxy(self):
         self.registry = DaDataRegistry()

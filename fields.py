@@ -16,7 +16,7 @@ SPECIFIC = {
 OPTIONAL = {"phone", "partner_name", "tax_clause", "representation_clause"}
 # Bump when changing source extraction, the prompt, the schema or completion settings.
 EXTRACTION_VERSION = 3
-DERIVATION_VERSION = 2
+DERIVATION_VERSION = 4
 DERIVATION_SECONDS = 6
 GENITIVE_TITLES = {
     "генеральный директор": "генерального директора",
@@ -27,7 +27,24 @@ GENITIVE_TITLES = {
     "управляющий": "управляющего",
     "управляющая": "управляющей",
 }
-CHARTER_CLAUSES = {"действующего на основании устава", "действующей на основании устава"}
+CHARTER_MALE = "действующего на основании устава"
+CHARTER_FEMALE = "действующей на основании устава"
+CHARTER_CLAUSES = {CHARTER_MALE, CHARTER_FEMALE}
+
+
+def charter_clause(name):
+    # A general director acts under the charter unless the source names another basis.
+    words = name.casefold().replace("ё", "е").split()
+    patronymic = words[-1] if len(words) >= 3 else ""
+    if patronymic.endswith("вич"):
+        return CHARTER_MALE
+    if patronymic.endswith(("вна", "ична")):
+        return CHARTER_FEMALE
+    surname = words[0] if words else ""
+    if surname.endswith(("ова", "ева", "ина", "ына", "ая", "яя", "ская", "цкая")):
+        return CHARTER_FEMALE
+    return CHARTER_MALE
+
 
 def extraction_keys(kind):
     keys = COMMON | SPECIFIC[kind]
@@ -240,14 +257,24 @@ def accepted_derivation(kind, fields, parsed_fields, registry_fields, conflicts,
         if may_suggest_charter and candidates.get("signer") == signer:
             accepted["signer"] = signer
         representative = candidates.get("representative_genitive", "")
-        if signer and (fields["signer"] or accepted.get("signer") == signer) and (
-            genitive_title and representative.startswith(genitive_title + " ")
-        ):
-            name = representative[len(genitive_title) + 1:]
-            if same_name_in_genitive(signer, name):
+        if signer and (fields["signer"] or accepted.get("signer") == signer) and genitive_title:
+            prefix = genitive_title + " "
+            if representative.startswith(prefix):
+                name = representative[len(prefix):]
+            elif representative and representative.casefold() != signer.casefold():
+                # The model may return only the inflected name when the position is known
+                # from the registry rather than from the card. Complete it with that title.
+                name = representative
+                representative = prefix + representative
+            else:
+                name = ""
+            if name and same_name_in_genitive(signer, name):
                 accepted["representative_genitive"] = representative
-                if may_suggest_charter and candidates.get("authority_clause") in CHARTER_CLAUSES:
-                    accepted["authority_clause"] = candidates["authority_clause"]
+        if (signer and genitive_title == GENITIVE_TITLES["генеральный директор"]
+                and not evidence.get("authority_clause")):
+            proposed = candidates.get("authority_clause", "")
+            if may_suggest_charter or not proposed or proposed in CHARTER_CLAUSES:
+                accepted["authority_clause"] = charter_clause(signer)
     elif candidates.get("address") == registry_fields.get("address"):
         # Registry localities alone are unsuitable as an address in the IP contract.
         address = candidates.get("address", "")
