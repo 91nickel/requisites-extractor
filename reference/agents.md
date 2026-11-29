@@ -1,5 +1,9 @@
 # Delegation and observations
 
+**Scope: Codex only.** This guidance and the observation log apply to Codex. Other agents work
+directly: they investigate, edit, and verify themselves without subagents and without recording
+rows in [the observation log](agent-observations.md).
+
 Follow the active environment and user instructions first. The team lead owns the full task,
 integration, and verification and may investigate or edit directly. Small or tightly coupled
 changes can be handled directly. Delegate bounded independent work only when allowed and when

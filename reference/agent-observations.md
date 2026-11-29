@@ -1,5 +1,7 @@
 # Subagent observations
 
+Scope: Codex only. Other agents do not add rows here; see [delegation guidance](agents.md).
+
 Add one row per actual delegated attempt. Use `unknown` when data is unavailable and include
 the source and scope of any token or cost measurement. See [delegation guidance](agents.md).
 
