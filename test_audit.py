@@ -184,7 +184,7 @@ class AuditTests(unittest.TestCase):
         self.assertNotIn("signer", payload["missing"])
         self.assertEqual(DIRECTOR, payload["fields"]["signer"])
         self.assertEqual("", payload["fields"]["representative_genitive"])
-        self.assertEqual("действующего на основании устава", payload["fields"]["authority_clause"])
+        self.assertEqual("действующего на основании Устава", payload["fields"]["authority_clause"])
         self.assertEqual("found", payload["registry"]["status"])
         self.assertEqual("applied", payload["derivation"]["status"])
         prompt = model.call_args_list[0].args[1]["messages"][1]["content"]
@@ -201,7 +201,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual("Omit this response field",
                          json.loads(events[4]["raw_body"])["suggestions"][0]["data"]["unnecessary_data"])
         self.assertEqual(payload["derivation"], events[5]["body"]["derivation"])
-        self.assertEqual({"authority_clause": "действующего на основании устава"},
+        self.assertEqual({"authority_clause": "действующего на основании Устава"},
                          events[5]["body"]["derived_fields"])
         self.assertNotIn("comparison_token", events[5]["body"])
         self.assertNotIn(payload["comparison_token"], str(events))

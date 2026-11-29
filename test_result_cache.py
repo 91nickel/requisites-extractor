@@ -222,7 +222,7 @@ class ExtractionCacheTests(unittest.TestCase):
         self.assertEqual(200, status)
         self.assertEqual("found", result["registry"]["status"])
         self.assertEqual("applied", result["derivation"]["status"])
-        self.assertEqual("действующего на основании устава", result["fields"]["authority_clause"])
+        self.assertEqual("действующего на основании Устава", result["fields"]["authority_clause"])
         self.assertEqual(2, registry.call_count)
         self.assertEqual(2, model.call_count)
         take.assert_called_once()
@@ -326,7 +326,7 @@ class ExtractionCacheTests(unittest.TestCase):
         candidate = party(name={"full_with_opf": FULL_NAME})
         model_fields = {
             "representative_genitive": "генерального директора Тестова Мира Учебного",
-            "authority_clause": "действующего на основании устава",
+            "authority_clause": "действующего на основании Устава",
             "partner_name": 'ООО "Учебное"',
             "phone": "+7 900 000-00-00",
             "address": "Чужой адрес",
@@ -387,7 +387,7 @@ class ExtractionCacheTests(unittest.TestCase):
         parsed.update(inn=INN, director=DIRECTOR)
         expected = {"signer": DIRECTOR,
                     "representative_genitive": "генерального директора Тестова Мира Учебного",
-                    "authority_clause": "действующего на основании устава"}
+                    "authority_clause": "действующего на основании Устава"}
 
         def completion(path, payload, deadline, timeout):
             schema = payload["response_format"]["json_schema"]
@@ -438,10 +438,10 @@ class ExtractionCacheTests(unittest.TestCase):
         self.assertEqual("applied", result["derivation"]["status"])
         expected = "генерального директора Тестова Мира Учебного"
         self.assertEqual(expected, result["derived_fields"]["representative_genitive"])
-        self.assertEqual("действующего на основании устава", result["derived_fields"]["authority_clause"])
+        self.assertEqual("действующего на основании Устава", result["derived_fields"]["authority_clause"])
         self.assertEqual(DIRECTOR, result["fields"]["signer"])
         self.assertEqual(expected, result["fields"]["representative_genitive"])
-        self.assertEqual("действующего на основании устава", result["fields"]["authority_clause"])
+        self.assertEqual("действующего на основании Устава", result["fields"]["authority_clause"])
         self.assertNotIn("representative_genitive", result["missing"])
         self.assertNotIn("authority_clause", result["missing"])
 
@@ -464,7 +464,7 @@ class ExtractionCacheTests(unittest.TestCase):
         self.assertEqual("applied", result["derivation"]["status"])
         self.assertEqual("генерального директора Тестовой Анны Ивановны",
                          result["fields"]["representative_genitive"])
-        self.assertEqual("действующей на основании устава", result["fields"]["authority_clause"])
+        self.assertEqual("действующей на основании Устава", result["fields"]["authority_clause"])
 
     def test_explicit_director_signer_receives_charter_clause(self):
         parsed = dict.fromkeys(extraction_keys("ooo"), "")
@@ -479,7 +479,7 @@ class ExtractionCacheTests(unittest.TestCase):
         with patch.object(self.cloud, "post", side_effect=completion):
             status, result = self.request()
         self.assertEqual(200, status)
-        self.assertEqual("действующего на основании устава", result["fields"]["authority_clause"])
+        self.assertEqual("действующего на основании Устава", result["fields"]["authority_clause"])
         self.assertEqual(DIRECTOR, result["fields"]["signer"])
 
     def test_document_director_does_not_replace_explicit_signer_by_proxy(self):
@@ -487,7 +487,7 @@ class ExtractionCacheTests(unittest.TestCase):
         parsed = dict.fromkeys(extraction_keys("ooo"), "")
         parsed.update(director=DIRECTOR, signer="Иванов Иван Иванович",
                       authority_clause="действующего на основании доверенности № 12")
-        output = {"signer": DIRECTOR, "authority_clause": "действующего на основании устава",
+        output = {"signer": DIRECTOR, "authority_clause": "действующего на основании Устава",
                   "representative_genitive": "генерального директора Тестова Мира Учебного"}
         with patch.object(self.cloud, "post", side_effect=[
             self.answer({"model": self.cloud.model}, parsed),
@@ -506,7 +506,7 @@ class ExtractionCacheTests(unittest.TestCase):
     def test_document_and_registry_disagree_on_director_without_a_signer(self):
         parsed = dict.fromkeys(extraction_keys("ooo"), "")
         parsed.update(inn=INN, director="Иванов Иван Иванович")
-        output = {"signer": DIRECTOR, "authority_clause": "действующего на основании устава",
+        output = {"signer": DIRECTOR, "authority_clause": "действующего на основании Устава",
                   "representative_genitive": "генерального директора Тестова Мира Учебного"}
         with patch("registry.subprocess.run", return_value=response(party())), \
                 patch.object(self.cloud, "post", side_effect=[
@@ -527,7 +527,7 @@ class ExtractionCacheTests(unittest.TestCase):
         parsed.update(inn=INN, signer="Иванов Иван Иванович",
                       authority_clause="действующего на основании доверенности № 12")
         inferred = {"representative_genitive": "генерального директора Тестова Мира Учебного",
-                    "authority_clause": "действующего на основании устава"}
+                    "authority_clause": "действующего на основании Устава"}
         with patch("registry.subprocess.run", return_value=response(party())), \
                 patch.object(self.cloud, "post", side_effect=[
                     self.answer({"model": self.cloud.model}, parsed),
@@ -547,7 +547,7 @@ class ExtractionCacheTests(unittest.TestCase):
         parsed = dict.fromkeys(extraction_keys("ooo"), "")
         parsed.update(signer="Тестов Мир Учебный", tax_clause="Должность подписанта: финансовый директор")
         suggestions = {"representative_genitive": "финансового директора Тестова Мира Учебного",
-                       "authority_clause": "действующего на основании устава"}
+                       "authority_clause": "действующего на основании Устава"}
         with patch.object(self.cloud, "post", side_effect=[
             self.answer({"model": self.cloud.model}, parsed),
             self.answer({"model": self.cloud.model}, suggestions),
