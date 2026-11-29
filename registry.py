@@ -6,7 +6,7 @@ import subprocess
 from time import monotonic
 
 from audit import CURRENT_REQUEST
-from fields import valid_entrepreneur_inn, valid_organization_inn, validate
+from fields import document_director, valid_entrepreneur_inn, valid_organization_inn, validate
 from result_cache import CacheWaitExpired, cache_key
 
 ENDPOINT = "https://suggestions.dadata.ru/suggestions/api/4_1/rs/findById/party"
@@ -27,6 +27,8 @@ def compare_fields(parsed_fields, registry_fields):
     conflicts = {}
     for key, value in registry_fields.items():
         parsed = parsed_fields.get(key, "").strip()
+        if key == "signer" and not parsed:
+            parsed = document_director(parsed_fields)
         if parsed and equivalent(parsed) != equivalent(value):
             conflicts[key] = {"document": parsed, "registry": value}
     return conflicts

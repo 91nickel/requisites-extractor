@@ -1,5 +1,6 @@
 from base64 import b64decode, urlsafe_b64encode
 from binascii import Error as Base64Error
+from contextlib import contextmanager
 from hashlib import sha256
 from hmac import compare_digest, digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,15 +9,16 @@ import os
 import re
 import sqlite3
 import sys
-from threading import BoundedSemaphore, Event, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
 from uuid import uuid4
 
 from audit import (AuditUnavailable, CURRENT_REQUEST, DailyQuota, RequestAudit, STATE,
                    document_body, integer_setting, open_journal)
-from cloud import CloudError, YandexCloud
+from cloud import CloudError, InvalidCloudResponse, YandexCloud
 from documents import FileWithText, MAX_FILE, MAX_TEXT, MIME, render, validate_source
-from fields import AliceAdapter, COMMON, EXTRACTION_VERSION, SPECIFIC, validate
+from fields import (AliceAdapter, COMMON, DERIVATION_SECONDS, DERIVATION_VERSION,
+                    EXTRACTION_VERSION, SPECIFIC, accepted_derivation, derivation_evidence, derivation_keys, extraction_keys, validate)
 from registry import DaDataRegistry, compare_fields
 from result_cache import CacheWaitExpired, cache_key, open_cache
 
@@ -63,7 +65,7 @@ def model_cache_key(kind, model, source, submitted):
 
 
 def complete_model_payload(kind, fields):
-    return (isinstance(fields, dict) and fields.keys() == COMMON | SPECIFIC[kind]
+    return (isinstance(fields, dict) and fields.keys() == extraction_keys(kind)
             and all(isinstance(value, str) for value in fields.values()))
 
 
@@ -95,6 +97,19 @@ def audited_payload(kind, name, value):
                                  if key in allowed and isinstance(entry, str)}}
 
 
+class ModelCycle:
+    def __init__(self):
+        self.lock = Lock()
+        self.admitted = False
+        self.users = 0
+
+    def admit(self, quota, check):
+        with self.lock:
+            if not self.admitted:
+                check(quota.take())
+                self.admitted = True
+
+
 class Handler(BaseHTTPRequestHandler):
     adapter = None
     registry = DaDataRegistry()
@@ -103,6 +118,8 @@ class Handler(BaseHTTPRequestHandler):
     model_cache = None
     request_id = None
     document_has_secret = False
+    model_cycles = {}
+    model_cycles_lock = Lock()
 
     def setup(self):
         self.request.settimeout(5)
@@ -178,21 +195,114 @@ class Handler(BaseHTTPRequestHandler):
             raise CloudError("Суточный лимит запросов на извлечение исчерпан. "
                              "Повторите после полуночи по Москве.", 429)
 
-    def admit_model(self):
-        self.check_quota(self.quota.take())
+    @contextmanager
+    def model_cycle(self, cache_key):
+        if self.quota is None:
+            yield None
+            return
+        if self.model_cache is None or not self.model_cache.ttl or not self.model_cache.max_bytes:
+            cycle = ModelCycle()
+            yield lambda: cycle.admit(self.quota, self.check_quota)
+            return
+        # A follower sharing extraction can be the leader for the optional second pass.
+        # Share the admission while requests for the same cache input overlap.
+        key = (self.model_cache, self.quota, cache_key)
+        with self.model_cycles_lock:
+            cycle = self.model_cycles.setdefault(key, ModelCycle())
+            cycle.users += 1
+        try:
+            yield lambda: cycle.admit(self.quota, self.check_quota)
+        finally:
+            with self.model_cycles_lock:
+                cycle.users -= 1
+                if not cycle.users:
+                    del self.model_cycles[key]
 
-    def model_fields(self, kind, source, submitted, deadline):
+    def model_fields(self, kind, source, key, deadline, before_model):
         def load():
-            if self.quota is None:
+            if before_model is None:
                 return self.adapter.extract(kind, source, deadline)
             self.check_quota(self.quota.available())
-            return self.adapter.extract(kind, source, deadline, before_model=self.admit_model)
+            return self.adapter.extract(kind, source, deadline, before_model=before_model)
 
         if self.model_cache is None:
             return load()
-        key = model_cache_key(kind, self.adapter.cloud.model, source, submitted)
         return self.model_cache.get_or_create(key, deadline, load,
                                               lambda value: complete_model_payload(kind, value))
+
+    def derived_fields(self, kind, fields, parsed_fields, registry_fields, conflicts, deadline, before_model):
+        keys = derivation_keys(fields)
+        if not keys:
+            return {}, {"status": "skipped"}
+
+        deadline = min(deadline, monotonic() + DERIVATION_SECONDS)
+
+        def accepted(values):
+            return accepted_derivation(kind, fields, parsed_fields, registry_fields, conflicts, values)
+
+        def load():
+            values = self.adapter.derive(kind, parsed_fields, registry_fields, keys, deadline,
+                                         before_model=before_model)
+            if not isinstance(values, dict):
+                raise InvalidCloudResponse
+            derived = accepted(values)
+            if not derived and (values.keys() != set(keys)
+                                or any(not isinstance(value, str) or value.strip() for value in values.values())):
+                raise InvalidCloudResponse
+            return derived
+
+        try:
+            if monotonic() >= deadline:
+                raise CacheWaitExpired
+            if self.model_cache is None:
+                derived = load()
+            else:
+                key = cache_key("derivation", DERIVATION_VERSION, kind, self.adapter.cloud.model,
+                                parsed_fields, registry_fields, fields, conflicts, keys)
+                derived = self.model_cache.get_or_create(key, deadline, load,
+                                                        lambda values: isinstance(values, dict) and accepted(values) == values)
+        except CloudError as exc:
+            status = {429: "quota_exhausted", 504: "timeout"}.get(exc.status, "unavailable")
+        except CacheWaitExpired:
+            status = "timeout"
+        except (InvalidCloudResponse, OSError, sqlite3.Error):
+            status = "unavailable"
+        else:
+            if not derived:
+                return {}, {"status": "no_suggestions"}
+            return derived, {"status": "applied", "warning":
+                             "Проверьте предложенные реквизиты и полномочия подписанта."}
+
+        return {}, {"status": status, "warning":
+                    "Дополнительные поля не удалось предложить. Проверьте и заполните их вручную."}
+
+    def extract(self, kind, submitted, deadline):
+        source = validate_source(submitted)
+        key = model_cache_key(kind, self.adapter.cloud.model, source, submitted) if self.model_cache else None
+        with self.model_cycle(key) as before_model:
+            parsed_fields = self.model_fields(kind, source, key, deadline, before_model)
+            contract_fields = {key: value for key, value in parsed_fields.items() if key != "director"}
+            fields, _, _ = validate(kind, contract_fields)
+            registry_fields, registry = self.registry.enrich(kind, fields, deadline)
+            registry["conflicts"] = compare_fields(parsed_fields, registry_fields)
+            registry["filled"] = {
+                key: value for key, value in registry_fields.items()
+                if not fields.get(key) and (kind, key) != ("ip", "address")
+            }
+            if kind == "ooo" and "signer" in registry["filled"]:
+                evidence = derivation_evidence(parsed_fields, registry["conflicts"])
+                fragments = ("signer", "representative_genitive", "authority_clause")
+                if "signer" in registry["conflicts"] or any(fields[key] or key in evidence for key in fragments):
+                    # Source wording may name a different person. Leave the registry director for review.
+                    registry["filled"].pop("signer")
+            fields.update(registry["filled"])
+            derived, derivation = self.derived_fields(kind, fields, parsed_fields, registry_fields,
+                                                      registry["conflicts"], deadline, before_model)
+        fields, missing, errors = validate(kind, {**fields, **derived})
+        return dict(mode="yandex", fields=fields, missing=missing, errors=errors,
+                    parsed_fields=parsed_fields, registry_fields=registry_fields,
+                    derived_fields=derived, derivation=derivation,
+                    comparison_token=sign_comparison(kind, parsed_fields, registry_fields), registry=registry)
 
     def process(self, audit, mime):
         if self.path not in ("/extract", "/render"):
@@ -232,22 +342,7 @@ class Handler(BaseHTTPRequestHandler):
                         {key for key in resolved if isinstance(key, str) and key in COMMON | SPECIFIC[kind]})
                 audit.request_body(request_body)
             if name == "source":
-                extraction_deadline = monotonic() + 48
-                source = validate_source(payload["source"])
-                parsed_fields = self.model_fields(kind, source, payload["source"], extraction_deadline)
-                fields, missing, errors = validate(kind, parsed_fields)
-                registry_fields, registry = self.registry.enrich(kind, fields, extraction_deadline)
-                registry["conflicts"] = compare_fields(parsed_fields, registry_fields)
-                registry["filled"] = {
-                    key: value for key, value in registry_fields.items()
-                    if not fields.get(key) and (kind, key) != ("ip", "address")
-                }
-                if registry["filled"]:
-                    fields, missing, errors = validate(kind, {**fields, **registry["filled"]})
-                return 200, dict(mode="yandex", fields=fields, missing=missing, errors=errors,
-                                 parsed_fields=parsed_fields, registry_fields=registry_fields,
-                                 comparison_token=sign_comparison(kind, parsed_fields, registry_fields),
-                                 registry=registry), mime
+                return 200, self.extract(kind, payload["source"], monotonic() + 48), mime
             else:
                 fields, missing, errors = validate(kind, payload["fields"])
                 if "comparison_token" in payload:

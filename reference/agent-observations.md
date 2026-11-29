@@ -14,3 +14,4 @@ the source and scope of any token or cost measurement. See [delegation guidance]
 | Reconciliation backend | implementer | gpt-6.2-sol | low | One attempt; implemented signed comparison and registry mapping | 46 tests | unknown |
 | Comparison form | implementer | gpt-6.2-sol | low | Two turns; built comparison UI and combined upload | PHP and JS fixture tests | unknown |
 | Model and DaData caching | implementer | gpt-6.2-sol | low | One attempt; bounded persistent caches, quota and concurrency | 56 tests and Docker build | unknown |
+| Conditional second model pass and quota | implementer | gpt-6.2-sol | low | Two turns; structured completion and cycle-based quota | 68 tests | unknown |

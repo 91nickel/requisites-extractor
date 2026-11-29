@@ -16,7 +16,7 @@ from zipfile import ZipFile
 
 from audit import DailyQuota, Journal, open_journal
 from cloud import CloudError, YandexCloud
-from fields import AliceAdapter, COMMON, SPECIFIC
+from fields import AliceAdapter, COMMON, SPECIFIC, extraction_keys
 from registry import DaDataRegistry
 from server import Handler
 from test_registry import API_KEY, DIRECTOR, INN, NAME as COMPANY, party, response
@@ -139,20 +139,24 @@ class AuditTests(unittest.TestCase):
         good = {"model": cloud.model, "choices": [
             {"finish_reason": "stop", "message": {"content": json.dumps(fields)}},
         ]}
+        derived = {**good, "choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps({key: "" for key in fields if key != "contract_date"}),
+        }}]}
         upstream = [
             CompletedProcess([], 0, (KEY + "\n200").encode()),
             CompletedProcess([], 0, json.dumps(good).encode() + b"\n200"),
+            CompletedProcess([], 0, json.dumps(derived).encode() + b"\n200"),
         ]
         with patch("cloud.subprocess.run", side_effect=upstream) as transport:
             self.assertEqual(200, self.post(handler)[0])
-        self.assertEqual(2, transport.call_count)
+        self.assertEqual(3, transport.call_count)
         events = self.events()
         self.assertEqual(uploaded, events[1]["body"]["source"])
         self.assertEqual(CARD, events[2]["text"])
         self.assertEqual(["cloud_response", "cloud_response"], [item["event"] for item in events[3:5]])
         self.assertEqual("[redacted]", events[3]["body"])
         self.assertEqual(good, json.loads(events[4]["body"]))
-        self.assertEqual(fields, events[5]["body"]["fields"])
+        self.assertEqual(fields, events[6]["body"]["fields"])
         self.assertFalse(self.quota.take())
 
     def test_registry_response_uses_same_quota_and_redacts_api_key(self):
@@ -164,7 +168,7 @@ class AuditTests(unittest.TestCase):
         cloud = YandexCloud("test-folder", KEY)
         handler.adapter = AliceAdapter(cloud)
         handler.registry = DaDataRegistry(API_KEY)
-        fields = dict.fromkeys(COMMON | SPECIFIC["ooo"], "")
+        fields = dict.fromkeys(extraction_keys("ooo"), "")
         fields.update(inn=INN)
         completion = {"model": cloud.model, "choices": [
             {"finish_reason": "stop", "message": {"content": json.dumps(fields)}},
@@ -182,7 +186,8 @@ class AuditTests(unittest.TestCase):
         self.assertEqual("", payload["fields"]["authority_clause"])
         self.assertEqual("", payload["fields"]["representative_genitive"])
         self.assertEqual("found", payload["registry"]["status"])
-        prompt = model.call_args.args[1]["messages"][1]["content"]
+        self.assertEqual("unavailable", payload["derivation"]["status"])
+        prompt = model.call_args_list[0].args[1]["messages"][1]["content"]
         self.assertIn(blob.decode(), prompt)
         self.assertIn(supplemental, prompt)
         events = self.events()
@@ -195,6 +200,8 @@ class AuditTests(unittest.TestCase):
         self.assertNotIn(API_KEY, str(events))
         self.assertEqual("Omit this response field",
                          json.loads(events[4]["raw_body"])["suggestions"][0]["data"]["unnecessary_data"])
+        self.assertEqual(payload["derivation"], events[5]["body"]["derivation"])
+        self.assertEqual({}, events[5]["body"]["derived_fields"])
         self.assertNotIn("comparison_token", events[5]["body"])
         self.assertNotIn(payload["comparison_token"], str(events))
         render_request = {"kind": "ooo", "fields": payload["fields"], "resolved_fields": [],

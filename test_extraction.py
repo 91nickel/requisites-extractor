@@ -176,7 +176,7 @@ class AliceTests(unittest.TestCase):
     def setUp(self):
         self.cloud = YandexCloud("test-folder", "key-for-test")
         self.adapter = AliceAdapter(self.cloud)
-        self.values = dict.fromkeys(COMMON | SPECIFIC["ooo"], "")
+        self.values = dict.fromkeys(COMMON | SPECIFIC["ooo"] | {"director"}, "")
         self.values.update(full_name="ООО «Учебное»", inn="000", kpp="000000000")
 
     def reply(self, content=None, model=None, reason="stop"):
@@ -188,8 +188,9 @@ class AliceTests(unittest.TestCase):
     def test_schema_and_validation(self):
         with patch.object(self.cloud, "post", return_value=self.reply()) as post:
             result = self.adapter.extract("ooo", TEXT, monotonic() + 10)
-        fields, missing, errors = validate("ooo", result)
-        self.assertEqual(self.values, fields)
+        fields, missing, errors = validate("ooo", {key: value for key, value in result.items() if key != "director"})
+        self.assertEqual(self.values, result)
+        self.assertEqual(self.values["inn"], fields["inn"])
         self.assertIn("signer", missing)
         self.assertIn("inn", errors)
         self.assertIn("contract_date", missing)
@@ -197,11 +198,11 @@ class AliceTests(unittest.TestCase):
         self.assertEqual("/v1/chat/completions", path)
         self.assertEqual("gpt://test-folder/aliceai-llm-flash", payload["model"])
         schema = payload["response_format"]["json_schema"]["schema"]
-        self.assertEqual(COMMON | SPECIFIC["ooo"], set(schema["required"]))
+        self.assertEqual(COMMON | SPECIFIC["ooo"] | {"director"}, set(schema["required"]))
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(TEXT, payload["messages"][1]["content"])
         self.assertIn("Явно указанный подписант имеет приоритет", payload["messages"][0]["content"])
-        self.assertIn("действующего на основании устава", payload["messages"][0]["content"])
+        self.assertIn("запиши отдельно в director", payload["messages"][0]["content"])
         self.assertIn("действующей на основании доверенности", payload["messages"][0]["content"])
 
     def test_alice_flash_accepts_folderless_response_model_uri(self):
@@ -442,7 +443,7 @@ class ServiceTests(unittest.TestCase):
             status, payload = reply.call_args.args
             self.assertEqual(200, status)
             self.assertEqual({"mode", "fields", "missing", "errors", "registry", "comparison_token",
-                              "parsed_fields", "registry_fields"}, payload.keys())
+                              "parsed_fields", "registry_fields", "derived_fields", "derivation"}, payload.keys())
             self.assertEqual("skipped", payload["registry"]["status"])
             self.assertEqual("yandex", payload["mode"])
             self.assertEqual(fields, payload["fields"])

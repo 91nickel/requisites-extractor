@@ -12,13 +12,15 @@ from time import monotonic
 import unittest
 from unittest.mock import Mock, patch
 
+from PIL import Image
+
 from audit import CURRENT_REQUEST, DailyQuota
-from cloud import COMPLETIONS_PATH, CloudError, YandexCloud
-from fields import AliceAdapter
+from cloud import COMPLETIONS_PATH, OCR_PATH, CloudError, YandexCloud
+from fields import AliceAdapter, COMMON, SPECIFIC, extraction_keys
 from registry import DaDataRegistry
 from result_cache import CacheWaitExpired, ResultCache, cache_key
-from server import Handler
-from test_registry import API_KEY, INN, IP_INN, party, response
+from server import Handler, verify_comparison
+from test_registry import API_KEY, DIRECTOR, FULL_NAME, INN, IP_INN, party, response
 
 TOKEN = "test-contract-service-token"
 MODEL_KEY = "test-model-api-key"
@@ -159,15 +161,20 @@ class ExtractionCacheTests(unittest.TestCase):
         return handler.reply.call_args.args
 
     @staticmethod
-    def completion(path, payload, deadline, timeout):
+    def answer(payload, fields):
+        return {"model": payload["model"], "choices": [
+            {"finish_reason": "stop", "message": {"content": json.dumps(fields)}},
+        ]}
+
+    @classmethod
+    def completion(cls, path, payload, deadline, timeout):
         if path != COMPLETIONS_PATH:
             raise AssertionError(path)
         properties = payload["response_format"]["json_schema"]["schema"]["properties"]
         fields = dict.fromkeys(properties, "")
-        fields.update(contract_date=DATE, inn=INN if "kpp" in fields else IP_INN)
-        return {"model": payload["model"], "choices": [
-            {"finish_reason": "stop", "message": {"content": json.dumps(fields)}},
-        ]}
+        if "contract_date" in fields:
+            fields.update(contract_date=DATE, inn=INN if "kpp" in fields else IP_INN)
+        return cls.answer(payload, fields)
 
     def test_repeat_does_not_run_ocr_or_model_and_registry_refreshes_after_expiry(self):
         moments = [datetime(2026, 11, 24, tzinfo=timezone.utc), datetime(2026, 11, 25, tzinfo=timezone.utc)]
@@ -194,7 +201,8 @@ class ExtractionCacheTests(unittest.TestCase):
             self.assertEqual("DaData", refreshed["registry"]["source"])
             self.assertEqual(DATE, refreshed["fields"]["contract_date"])
             self.assertEqual(429, self.request({"text": TEXT + " отличающийся"})[0])
-        model.assert_called_once()
+        self.assertEqual(2, model.call_count)
+        self.assertEqual("quota_exhausted", refreshed["derivation"]["status"])
         ocr_pipeline.assert_called_once()
         self.assertEqual(2, registry.call_count)
         for cache, forbidden in ((self.model_cache, (TEXT, TOKEN, MODEL_KEY)),
@@ -204,6 +212,20 @@ class ExtractionCacheTests(unittest.TestCase):
                 for value in forbidden:
                     self.assertNotIn(value, record.read_text())
 
+    def test_dadata_refresh_with_unchanged_fields_uses_both_model_cache_entries(self):
+        with patch.object(self.cloud, "post", side_effect=self.completion) as model, \
+                patch("registry.subprocess.run", return_value=response(party())) as registry, \
+                patch.object(self.quota, "take", wraps=self.quota.take) as take:
+            self.assertEqual(200, self.request()[0])
+            self.registry_clock.return_value += 10
+            status, result = self.request()
+        self.assertEqual(200, status)
+        self.assertEqual("found", result["registry"]["status"])
+        self.assertEqual("no_suggestions", result["derivation"]["status"])
+        self.assertEqual(2, registry.call_count)
+        self.assertEqual(2, model.call_count)
+        take.assert_called_once()
+
     def test_file_text_kind_and_model_version_change_cache_key(self):
         self.quota.limit = 0
         self.registry = DaDataRegistry()
@@ -211,19 +233,19 @@ class ExtractionCacheTests(unittest.TestCase):
         with patch.object(self.cloud, "post", side_effect=self.completion) as model:
             self.assertEqual(200, self.request(source)[0])
             self.assertEqual(200, self.request({**source, "name": "two.txt"})[0])
-            self.assertEqual(1, model.call_count)
+            self.assertEqual(2, model.call_count)
             for change in ({"text": TEXT + " ещё"}, {"base64": "dGVzdAo="}):
                 self.assertEqual(200, self.request({**source, **change})[0])
             self.assertEqual(200, self.request(source, "ip")[0])
             self.cloud.model += "/next"
             self.assertEqual(200, self.request(source)[0])
-            with patch("server.EXTRACTION_VERSION", 2):
+            with patch("server.EXTRACTION_VERSION", 999):
                 self.assertEqual(200, self.request(source)[0])
-            self.assertEqual(6, model.call_count)
+            self.assertEqual(9, model.call_count)
 
-    def test_ocr_error_keeps_quota_and_incomplete_model_response_is_not_saved(self):
+    def test_local_source_failure_keeps_quota_and_incomplete_model_response_is_not_saved(self):
         self.registry = DaDataRegistry()
-        with patch("fields.extract_text", side_effect=CloudError("OCR failed")), \
+        with patch("fields.extract_text", side_effect=CloudError("local extraction failed")), \
                 patch.object(self.cloud, "post") as model:
             self.assertEqual(502, self.request()[0])
         model.assert_not_called()
@@ -240,7 +262,41 @@ class ExtractionCacheTests(unittest.TestCase):
         with patch.object(self.cloud, "post", side_effect=self.completion) as model:
             self.assertEqual(200, self.request()[0])
             self.assertEqual(200, self.request()[0])
-            model.assert_called_once()
+            self.assertEqual(2, model.call_count)
+
+    @staticmethod
+    def image_source():
+        image = BytesIO()
+        Image.new("RGB", (64, 64), "white").save(image, format="PNG")
+        return {"mime": "image/png", "name": "source.png", "base64": b64encode(image.getvalue()).decode()}
+
+    def test_ocr_failure_uses_quota_and_a_second_request_makes_no_external_call(self):
+        self.registry = DaDataRegistry()
+        with patch.object(self.cloud, "post", side_effect=CloudError("OCR unavailable")) as model:
+            self.assertEqual(502, self.request(self.image_source())[0])
+            self.assertFalse(self.quota.available())
+            self.assertEqual(429, self.request(self.image_source())[0])
+        model.assert_called_once()
+        self.assertEqual(OCR_PATH, model.call_args.args[0])
+
+    def test_ocr_and_both_alice_passes_share_one_unit(self):
+        self.registry = DaDataRegistry()
+
+        def completion(path, payload, deadline, timeout):
+            if path == OCR_PATH:
+                return {"textAnnotation": {"fullText": TEXT}}
+            return self.completion(path, payload, deadline, timeout)
+
+        source = self.image_source()
+        with patch.object(self.cloud, "post", side_effect=completion) as model, \
+                patch.object(self.quota, "take", wraps=self.quota.take) as take:
+            status, result = self.request(source)
+            self.assertEqual(200, status)
+            self.assertEqual("no_suggestions", result["derivation"]["status"])
+            self.assertEqual(200, self.request(source)[0])
+        self.assertEqual([OCR_PATH, COMPLETIONS_PATH, COMPLETIONS_PATH],
+                         [call.args[0] for call in model.call_args_list])
+        take.assert_called_once()
 
     def test_parallel_identical_and_distinct_inputs_share_atomic_quota(self):
         self.registry = DaDataRegistry()
@@ -261,7 +317,256 @@ class ExtractionCacheTests(unittest.TestCase):
             self.assertEqual(200, winner.result(2)[0])
             for repeat in repeats:
                 self.assertEqual(200, repeat.result(2)[0])
+        self.assertEqual(2, model.call_count)
+
+    def test_derivation_accepts_grounded_fields_and_preserves_review_data(self):
+        parsed = dict.fromkeys(extraction_keys("ooo"), "")
+        parsed.update(inn=INN, address="Адрес из карточки", tax_clause="Налоговый режим: УСН; Телефон: +7 900 000-00-00")
+        candidate = party(name={"full_with_opf": FULL_NAME})
+        model_fields = {
+            "representative_genitive": "генерального директора Тестова Мира Учебного",
+            "authority_clause": "действующего на основании устава",
+            "partner_name": 'ООО "Учебное"',
+            "phone": "+7 900 000-00-00",
+            "address": "Чужой адрес",
+            "contract_date": DATE,
+            "email": "invented@example.test",
+            "bank_name": "Придуманный банк",
+            "account": 42,
+            "unknown": "вне схемы",
+        }
+
+        def completion(path, payload, deadline, timeout):
+            schema = payload["response_format"]["json_schema"]
+            if schema["name"] == "contract_fields":
+                return self.answer(payload, parsed)
+            self.assertEqual(6, timeout)
+            self.assertLessEqual(deadline - monotonic(), timeout)
+            data = json.loads(payload["messages"][1]["content"])
+            self.assertEqual(parsed, data["parsed_fields"])
+            self.assertEqual(DIRECTOR, data["registry_fields"]["signer"])
+            self.assertEqual(FULL_NAME, data["registry_fields"]["full_name"])
+            self.assertEqual(
+                sorted({"phone", "email", "bank_name", "bic", "corr_account", "account",
+                        "authority_clause", "representative_genitive", "partner_name"}),
+                schema["schema"]["required"],
+            )
+            return self.answer(payload, model_fields)
+
+        with patch("registry.subprocess.run", return_value=response(candidate)), \
+                patch.object(self.cloud, "post", side_effect=completion) as model, \
+                patch.object(self.quota, "take", wraps=self.quota.take) as take:
+            status, result = self.request()
+            self.assertEqual(200, status)
+            self.assertEqual("applied", result["derivation"]["status"])
+            expected = {key: model_fields[key] for key in (
+                "representative_genitive", "authority_clause", "partner_name", "phone")}
+            self.assertEqual(expected, result["derived_fields"])
+            self.assertEqual(DIRECTOR, result["fields"]["signer"])
+            self.assertEqual(parsed, result["parsed_fields"])
+            self.assertEqual(parsed["address"], result["fields"]["address"])
+            for key in ("contract_date", "email", "bank_name", "account"):
+                self.assertEqual("", result["fields"][key])
+            self.assertEqual(result["registry"]["conflicts"],
+                             verify_comparison("ooo", result["comparison_token"]))
+            self.assertIn("address", result["registry"]["conflicts"])
+            self.assertFalse(self.quota.available())
+
+            status, repeated = self.request()
+            self.assertEqual(200, status)
+            self.assertEqual(expected, repeated["derived_fields"])
+            self.assertNotEqual(result["comparison_token"], repeated["comparison_token"])
+        self.assertEqual(2, model.call_count)
+        take.assert_called_once()
+
+    def test_document_director_can_be_suggested_as_signer_without_dadata(self):
+        self.registry = DaDataRegistry()
+        card = f"Генеральный директор: {DIRECTOR}"
+        parsed = dict.fromkeys(extraction_keys("ooo"), "")
+        parsed.update(inn=INN, director=DIRECTOR)
+        expected = {"signer": DIRECTOR,
+                    "representative_genitive": "генерального директора Тестова Мира Учебного",
+                    "authority_clause": "действующего на основании устава"}
+
+        def completion(path, payload, deadline, timeout):
+            schema = payload["response_format"]["json_schema"]
+            text = payload["messages"][1]["content"]
+            if schema["name"] == "contract_fields":
+                self.assertEqual(card, text)
+                self.assertIn("director", schema["schema"]["required"])
+                return self.answer(payload, parsed)
+            data = json.loads(text)
+            self.assertEqual(parsed, data["parsed_fields"])
+            self.assertEqual({}, data["registry_fields"])
+            self.assertIn("signer", schema["schema"]["required"])
+            return self.answer(payload, expected)
+
+        with patch.object(self.cloud, "post", side_effect=completion) as model, \
+                patch.object(self.quota, "take", wraps=self.quota.take) as take:
+            status, result = self.request({"text": card})
+            self.assertEqual(200, status)
+            self.assertEqual("not_configured", result["registry"]["status"])
+            self.assertEqual(DIRECTOR, result["parsed_fields"]["director"])
+            self.assertEqual("", result["parsed_fields"]["signer"])
+            self.assertEqual(expected, result["derived_fields"])
+            for key, value in expected.items():
+                self.assertEqual(value, result["fields"][key])
+            self.assertNotIn("director", result["fields"])
+            self.assertEqual("", result["fields"]["contract_date"])
+            self.assertEqual(200, self.request({"text": card})[0])
+        self.assertEqual(2, model.call_count)
+        take.assert_called_once()
+
+    def test_document_director_does_not_replace_explicit_signer_by_proxy(self):
+        self.registry = DaDataRegistry()
+        parsed = dict.fromkeys(extraction_keys("ooo"), "")
+        parsed.update(director=DIRECTOR, signer="Иванов Иван Иванович",
+                      authority_clause="действующего на основании доверенности № 12")
+        output = {"signer": DIRECTOR, "authority_clause": "действующего на основании устава",
+                  "representative_genitive": "генерального директора Тестова Мира Учебного"}
+        with patch.object(self.cloud, "post", side_effect=[
+            self.answer({"model": self.cloud.model}, parsed),
+            self.answer({"model": self.cloud.model}, output),
+        ]) as model:
+            status, result = self.request()
+        self.assertEqual(200, status)
+        self.assertEqual(parsed["signer"], result["fields"]["signer"])
+        self.assertEqual(parsed["authority_clause"], result["fields"]["authority_clause"])
+        self.assertEqual("", result["fields"]["representative_genitive"])
+        self.assertEqual({}, result["derived_fields"])
+        schema = model.call_args.args[1]["response_format"]["json_schema"]["schema"]["required"]
+        self.assertNotIn("signer", schema)
+        self.assertNotIn("authority_clause", schema)
+
+    def test_document_and_registry_disagree_on_director_without_a_signer(self):
+        parsed = dict.fromkeys(extraction_keys("ooo"), "")
+        parsed.update(inn=INN, director="Иванов Иван Иванович")
+        output = {"signer": DIRECTOR, "authority_clause": "действующего на основании устава",
+                  "representative_genitive": "генерального директора Тестова Мира Учебного"}
+        with patch("registry.subprocess.run", return_value=response(party())), \
+                patch.object(self.cloud, "post", side_effect=[
+                    self.answer({"model": self.cloud.model}, parsed),
+                    self.answer({"model": self.cloud.model}, output),
+                ]):
+            status, result = self.request()
+        self.assertEqual(200, status)
+        conflict = {"signer": {"document": parsed["director"], "registry": DIRECTOR}}
+        self.assertEqual(conflict, result["registry"]["conflicts"])
+        self.assertEqual(conflict, verify_comparison("ooo", result["comparison_token"]))
+        self.assertEqual("", result["fields"]["signer"])
+        self.assertEqual("", result["fields"]["representative_genitive"])
+        self.assertEqual("", result["fields"]["authority_clause"])
+
+    def test_conflicting_signers_do_not_produce_a_new_representative(self):
+        parsed = dict.fromkeys(extraction_keys("ooo"), "")
+        parsed.update(inn=INN, signer="Иванов Иван Иванович",
+                      authority_clause="действующего на основании доверенности № 12")
+        inferred = {"representative_genitive": "генерального директора Тестова Мира Учебного",
+                    "authority_clause": "действующего на основании устава"}
+        with patch("registry.subprocess.run", return_value=response(party())), \
+                patch.object(self.cloud, "post", side_effect=[
+                    self.answer({"model": self.cloud.model}, parsed),
+                    self.answer({"model": self.cloud.model}, inferred),
+                ]) as model:
+            status, result = self.request()
+        self.assertEqual(200, status)
+        self.assertEqual({"document": parsed["signer"], "registry": DIRECTOR},
+                         result["registry"]["conflicts"]["signer"])
+        self.assertEqual(parsed["authority_clause"], result["fields"]["authority_clause"])
+        self.assertEqual(parsed["signer"], result["fields"]["signer"])
+        self.assertEqual({}, result["derived_fields"])
+        self.assertEqual(2, model.call_count)
+
+    def test_derivation_declines_explicit_signer_using_a_known_position_without_dadata(self):
+        self.registry = DaDataRegistry()
+        parsed = dict.fromkeys(extraction_keys("ooo"), "")
+        parsed.update(signer="Тестов Мир Учебный", tax_clause="Должность подписанта: финансовый директор")
+        suggestions = {"representative_genitive": "финансового директора Тестова Мира Учебного",
+                       "authority_clause": "действующего на основании устава"}
+        with patch.object(self.cloud, "post", side_effect=[
+            self.answer({"model": self.cloud.model}, parsed),
+            self.answer({"model": self.cloud.model}, suggestions),
+        ]):
+            status, result = self.request()
+        self.assertEqual(200, status)
+        self.assertEqual({"representative_genitive": suggestions["representative_genitive"]},
+                         result["derived_fields"])
+        self.assertEqual(parsed["signer"], result["fields"]["signer"])
+        self.assertEqual("", result["fields"]["authority_clause"])
+
+    def test_no_second_call_if_only_date_is_missing(self):
+        self.registry = DaDataRegistry()
+        parsed = dict.fromkeys(COMMON | SPECIFIC["ooo"], "Заполнено")
+        parsed["director"] = ""
+        parsed.update(contract_date="", inn=INN, phone="+7 900 000-00-00",
+                      email="office@example.test", bic="040000001", account="0" * 19 + "7",
+                      corr_account="0" * 20, kpp="123401001", ogrn="1234567890127")
+        with patch.object(self.cloud, "post", return_value=self.answer({"model": self.cloud.model}, parsed)) as model:
+            status, result = self.request()
+        self.assertEqual(200, status)
+        self.assertEqual("skipped", result["derivation"]["status"])
+        self.assertEqual(["contract_date"], result["missing"])
         model.assert_called_once()
+
+    def test_cached_extraction_charges_when_derivation_retries_on_new_cycle(self):
+        self.registry = DaDataRegistry()
+        first_attempt = True
+
+        def completion(path, payload, deadline, timeout):
+            nonlocal first_attempt
+            schema = payload["response_format"]["json_schema"]
+            if schema["name"] == "contract_fields":
+                parsed = dict.fromkeys(schema["schema"]["required"], "")
+                parsed["full_name"] = FULL_NAME
+                return self.answer(payload, parsed)
+            self.assertEqual({}, json.loads(payload["messages"][1]["content"])["registry_fields"])
+            if first_attempt:
+                first_attempt = False
+                raise CloudError("timeout", 504)
+            return self.answer(payload, {"partner_name": 'ООО "Учебное"'})
+
+        with patch.object(self.cloud, "post", side_effect=completion) as model, \
+                patch.object(self.quota, "take", wraps=self.quota.take) as take:
+            status, timeout = self.request()
+            self.assertEqual(200, status)
+            self.assertEqual("timeout", timeout["derivation"]["status"])
+            self.assertIn("warning", timeout["derivation"])
+            self.assertEqual(FULL_NAME, timeout["fields"]["full_name"])
+            self.assertEqual(1, take.call_count)
+            self.assertEqual(2, model.call_count)
+
+            status, exhausted = self.request()
+            self.assertEqual(200, status)
+            self.assertEqual("quota_exhausted", exhausted["derivation"]["status"])
+            self.assertEqual(2, take.call_count)
+            self.assertEqual(2, model.call_count)
+
+            self.quota.limit = 2
+            status, filled = self.request()
+            self.assertEqual(200, status)
+            self.assertEqual({"partner_name": 'ООО "Учебное"'}, filled["derived_fields"])
+            self.assertEqual(3, take.call_count)
+            self.assertEqual(3, model.call_count)
+
+            self.assertEqual(200, self.request()[0])
+            self.assertEqual(3, take.call_count)
+            self.assertEqual(3, model.call_count)
+
+    def test_invalid_derivation_json_preserves_extraction(self):
+        self.registry = DaDataRegistry()
+        parsed = dict.fromkeys(extraction_keys("ooo"), "")
+        parsed.update(full_name=FULL_NAME, address="Учебный адрес")
+        bad = self.answer({"model": self.cloud.model}, {})
+        bad["choices"][0]["message"]["content"] = "{invalid JSON"
+        with patch.object(self.cloud, "post", side_effect=[
+            self.answer({"model": self.cloud.model}, parsed), bad,
+        ]) as model:
+            status, result = self.request()
+        self.assertEqual(200, status)
+        self.assertEqual({key: value for key, value in parsed.items() if key != "director"}, result["fields"])
+        self.assertEqual({}, result["derived_fields"])
+        self.assertEqual("unavailable", result["derivation"]["status"])
+        self.assertEqual(2, model.call_count)
 
     def test_registry_coalesces_success_and_separates_lookup_parameters(self):
         entered, release = Event(), Event()
