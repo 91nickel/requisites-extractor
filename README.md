@@ -58,7 +58,7 @@ docker compose -f compose.yaml -f compose.local.yaml start
 | Хост | `terra-led.ru` |
 | SSH | `ssh -p 22122 nikita@terra-led.ru` |
 | Каталог | `/home/nikita/projects/terra-contracts` |
-| Git origin | [91nickel/requisites-extractor](https://github.com/91nickel/requisites-extractor.git) |
+| Git origin | `git@github.com:91nickel/requisites-extractor.git` |
 
 1. В целевом каталоге настройте `.env` по [примеру](.env.example), используя производственные значения.
 2. Из этого каталога запустите контейнер. Порт будет доступен на хосте только по адресу `127.0.0.1:18080`.
