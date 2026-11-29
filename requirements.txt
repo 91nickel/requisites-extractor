@@ -1,0 +1,5 @@
+defusedxml==0.7.1
+olefile==0.47
+Pillow==12.2.0
+pypdf==6.10.0
+lxml==6.0.2

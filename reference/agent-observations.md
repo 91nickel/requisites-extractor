@@ -1,0 +1,11 @@
+# Subagent observations
+
+Add one row per actual delegated attempt. Use `unknown` when data is unavailable and include
+the source and scope of any token or cost measurement. See [delegation guidance](agents.md).
+
+| Task | Role | Model | Reasoning | Attempt / result | Checks | Tokens / cost (source and scope) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Agent documentation and reference structure | implementer | gpt-6.2-sol | low | One attempt; prepared English documentation | Link checks and review | unknown |
+| WSL development guidance | implementer | gpt-6.2-sol | low | One attempt; clarified local default | Patch check | unknown |
+| Russian operator README | implementer | gpt-6.2-sol | low | One attempt; deployment, configuration and usage guide | Links, Compose configuration and review | unknown |
+| Production readiness | researcher | gpt-6.2-sol | low | One read-only audit | Configuration checks and 30 offline tests | unknown |

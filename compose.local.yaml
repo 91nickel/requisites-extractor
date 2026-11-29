@@ -1,0 +1,10 @@
+services:
+  contract:
+    networks:
+      terra:
+        aliases:
+          - contract
+networks:
+  terra:
+    external: true
+    name: terra-led_default

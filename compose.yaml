@@ -1,0 +1,26 @@
+name: terra-contract
+services:
+  contract:
+    build: .
+    restart: unless-stopped
+    environment:
+      YANDEX_FOLDER_ID: "${YANDEX_FOLDER_ID:?Set YANDEX_FOLDER_ID in .env}"
+      YANDEX_MODEL_URI: "${YANDEX_MODEL_URI:-}"
+      YANDEX_API_KEY: "${YANDEX_API_KEY:?Set YANDEX_API_KEY in .env}"
+      CONTRACT_SERVICE_TOKEN: "${CONTRACT_SERVICE_TOKEN:?Set CONTRACT_SERVICE_TOKEN in .env}"
+      DAILY_REQUEST_LIMIT: "${DAILY_REQUEST_LIMIT:-0}"
+      AUDIT_RETENTION_DAYS: "${AUDIT_RETENTION_DAYS:-14}"
+      AUDIT_MAX_MIB: "${AUDIT_MAX_MIB:-256}"
+    volumes:
+      - contract-state:/var/lib/terra-contract
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777,noexec,nosuid,nodev
+    mem_limit: 512m
+    pids_limit: 64
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  contract-state:
