@@ -161,6 +161,27 @@ def validate_file(source):
         raise ValueError("Файл повреждён, не соответствует типу или выходит за допустимые пределы.") from exc
     return ext, blob
 
+def substitute_runs(runs, values):
+    # A Word edit can split a placeholder across several runs. Replace it in the
+    # first run of the match and keep the surrounding run formatting intact.
+    chars = [(char, index) for index, run in enumerate(runs) for char in (run.text or "")]
+    text = "".join(char for char, _ in chars)
+    matches = list(KEY.finditer(text))
+    if not matches:
+        return
+    pieces = [[] for _ in runs]
+    position = 0
+    for match in matches:
+        for char, index in chars[position:match.start()]:
+            pieces[index].append(char)
+        pieces[chars[match.start()][1]].append(values[match[1]])
+        position = match.end()
+    for char, index in chars[position:]:
+        pieces[index].append(char)
+    for run, piece in zip(runs, pieces):
+        run.text = "".join(piece) or None
+
+
 def render(kind, values):
     values = dict(values)
     stamped = date.fromisoformat(values["contract_date"])
@@ -183,12 +204,12 @@ def render(kind, values):
                 for para in list(root.iter(WORD + "p")):
                     runs = list(para.iter(WORD + "t"))
                     line = "".join(run.text or "" for run in runs)
-                    if "{{ phone }}" in line and not values["phone"]:
+                    if (("{{ phone }}" in line and not values["phone"])
+                            or ("{{ okpo }}" in line and not values.get("okpo"))):
                         para.getparent().remove(para)
                         continue
-                    for run in runs:
-                        run.text = KEY.sub(lambda m: values[m[1]], run.text or "") or None
-                    if line.startswith("Партнер  ___"):
+                    substitute_runs(runs, values)
+                    if "{{ signer }}" not in line and line.startswith("Партнер  ___"):
                         runs[-1].text = (runs[-1].text or "") + " / " + values["signer"]
                 data = etree.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
                 if b"{{" in data or b"}}" in data:

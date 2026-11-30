@@ -2,12 +2,6 @@
 !Dockerfile
 !requirements.txt
 !server.py
-!documents.py
-!fields.py
-!cloud.py
-!audit.py
-!registry.py
-!result_cache.py
-!templates/
-!templates/ip.docx
-!templates/ooo.docx
+!app/
+app/__pycache__
+app/prompts/*.txt

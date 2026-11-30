@@ -1,0 +1,8 @@
+services:
+  contract:
+    ports:
+      - "127.0.0.1:8765:8080"
+    environment:
+      SANDBOX_MODE: "1"
+    volumes:
+      - ./app/static:/app/app/static:ro

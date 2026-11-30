@@ -8,7 +8,7 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 from time import monotonic, sleep, time
 
-from audit import CURRENT_REQUEST, STATE, integer_setting
+from .audit import CURRENT_REQUEST, STATE, integer_setting
 
 MAX_ENTRIES = 10000
 

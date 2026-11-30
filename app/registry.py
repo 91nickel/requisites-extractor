@@ -5,14 +5,14 @@ import re
 import subprocess
 from time import monotonic
 
-from audit import CURRENT_REQUEST
-from fields import document_director, valid_entrepreneur_inn, valid_organization_inn, validate
-from result_cache import CacheWaitExpired, cache_key
+from .audit import CURRENT_REQUEST
+from .fields import document_director, valid_entrepreneur_inn, valid_organization_inn, validate
+from .cache import CacheWaitExpired, cache_key
 
 ENDPOINT = "https://suggestions.dadata.ru/suggestions/api/4_1/rs/findById/party"
 MAX_RESPONSE = 512 * 1024
 # Bump when changing which parts of the DaData response are eligible for reuse.
-REGISTRY_CACHE_VERSION = 1
+REGISTRY_CACHE_VERSION = 2
 QUOTE_VARIANTS = str.maketrans('«»“”„', '"""""')
 
 
@@ -43,7 +43,8 @@ def person_name(fio):
     return " ".join(part.strip() for part in parts if part.strip())
 
 
-def director_name(party):
+def director_details(party):
+    """Return the accepted general director's name and position, or empty strings."""
     managers = party.get("managers")
     if managers is None:
         # The basic tariff exposes a single management summary, but no complete manager list.
@@ -53,21 +54,21 @@ def director_name(party):
         if (not isinstance(name, str) or not isinstance(post, str)
                 or equivalent(post) != "генеральный директор"
                 or not re.fullmatch(r"[А-Яа-яЁё][А-Яа-яЁё'’-]*(?:\s+[А-Яа-яЁё][А-Яа-яЁё'’-]*){1,3}", name.strip())):
-            return ""
-        return " ".join(name.split())
+            return "", ""
+        return " ".join(name.split()), "Генеральный директор"
     if not isinstance(managers, list) or len(managers) != 1:
-        return ""
+        return "", ""
     manager = object_or_empty(managers[0])
     post = manager.get("post")
     if (manager.get("type") != "EMPLOYEE" or manager.get("invalidity")
             or not isinstance(post, str) or equivalent(post) != "генеральный директор"):
-        return ""
+        return "", ""
     name = person_name(manager.get("fio"))
     management = object_or_empty(party.get("management"))
     summary = management.get("name")
     if summary and (not isinstance(summary, str) or equivalent(summary) != equivalent(name)):
-        return ""
-    return name
+        return "", ""
+    return name, "Генеральный директор"
 
 
 def audit_event(event, **data):
@@ -221,8 +222,10 @@ class DaDataRegistry:
         candidates = {"inn": inn, "address": address.get("unrestricted_value") or address.get("value")}
         if kind == "ooo":
             name = object_or_empty(party.get("name"))
+            signer, signer_position = director_details(party)
             candidates.update(full_name=name.get("full_with_opf"), partner_name=name.get("short_with_opf"),
-                              signer=director_name(party), kpp=party.get("kpp"), ogrn=party.get("ogrn"))
+                              signer=signer, signer_position=signer_position,
+                              kpp=party.get("kpp"), ogrn=party.get("ogrn"), okpo=party.get("okpo"))
         else:
             candidates.update(entrepreneur_name=person_name(party.get("fio")), ogrnip=party.get("ogrn"))
         candidates = {key: value for key, value in candidates.items() if isinstance(value, str)}

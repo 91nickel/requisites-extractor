@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Песочница извлечения</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f3f4f6;
+    --panel: #ffffff;
+    --ink: #17191f;
+    --muted: #6b7280;
+    --line: #e1e4e9;
+    --accent: #1f6feb;
+    --accent-hover: #1858c4;
+    --danger: #b42318;
+    --ok: #067647;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  .page { max-width: 1240px; margin: 0 auto; padding: 32px 20px 48px; }
+  .top { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+  h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -0.02em; }
+  h2 { margin: 0; font-size: 17px; letter-spacing: -0.01em; }
+  .sub { margin: 0; color: var(--muted); max-width: 720px; }
+  .tag {
+    flex: none; padding: 5px 10px; border: 1px solid var(--line); border-radius: 999px;
+    background: #fff; color: var(--muted); font: 12px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .grid { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr); gap: 18px; align-items: start; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .panel {
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 20px; box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+  }
+  .field { display: block; margin-bottom: 16px; font-weight: 600; font-size: 13px; }
+  .field .hint, .hint { display: block; margin-top: 6px; color: var(--muted); font-weight: 400; font-size: 12px; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  input[type="password"], input[type="number"], select, textarea {
+    display: block; width: 100%; margin-top: 7px; padding: 10px 12px;
+    border: 1px solid var(--line); border-radius: 10px; background: #fbfcfd; color: var(--ink);
+    font: 14px/1.45 inherit; font-weight: 400; outline: none; transition: border-color .15s, box-shadow .15s;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(31, 111, 235, .12); }
+  textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+  #prompt { min-height: 240px; }
+  input[type="file"] {
+    display: block; width: 100%; margin-top: 7px; padding: 10px 12px;
+    border: 1px dashed #c8cdd5; border-radius: 10px; background: #fbfcfd; font-weight: 400;
+  }
+  input[type="file"]::file-selector-button {
+    margin-right: 10px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px;
+    background: #fff; color: var(--ink); font: inherit; font-size: 13px; cursor: pointer;
+  }
+  .check { display: flex; align-items: center; gap: 8px; margin: 4px 0 18px; font-size: 13px; font-weight: 600; }
+  .check input { width: 16px; height: 16px; accent-color: var(--accent); }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  code { font-size: 12px; background: #f0f2f5; padding: 1px 5px; border-radius: 5px; }
+  .actions { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  button {
+    border: 0; border-radius: 10px; padding: 11px 18px; background: var(--accent); color: #fff;
+    font: 600 14px/1 inherit; cursor: pointer; transition: background .15s, opacity .15s;
+  }
+  button:hover:not(:disabled) { background: var(--accent-hover); }
+  button:disabled { opacity: .55; cursor: default; }
+  button.ghost {
+    padding: 7px 11px; background: #fff; color: var(--ink); border: 1px solid var(--line); font-weight: 600;
+  }
+  button.ghost:hover:not(:disabled) { background: #f5f7fa; }
+  button.secondary {
+    padding: 11px 18px; background: #fff; color: var(--ink); border: 1px solid var(--line);
+  }
+  button.secondary:hover:not(:disabled) { background: #f5f7fa; }
+  .status { color: var(--muted); font-size: 13px; }
+  .status.ok { color: var(--ok); }
+  .status.error { color: var(--danger); }
+  .output { position: sticky; top: 20px; }
+  .output-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+  .result {
+    margin: 0; padding: 14px; min-height: 280px; max-height: 62vh; overflow: auto;
+    border: 1px solid var(--line); border-radius: 10px; background: #fbfcfd;
+    font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+  }
+  details { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
+  summary { cursor: pointer; color: var(--muted); font-size: 13px; font-weight: 600; }
+  details pre {
+    margin: 10px 0 0; padding: 12px; max-height: 42vh; overflow: auto;
+    border: 1px solid var(--line); border-radius: 10px; background: #fbfcfd;
+    font-size: 12px; white-space: pre-wrap; word-break: break-word;
+  }
+  .preview { margin-top: 18px; }
+  .preview .result { min-height: 160px; max-height: 48vh; }
+  .preview-state { margin: 0; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<main class="page">
+  <header class="top">
+    <div>
+      <h1>Песочница извлечения</h1>
+      <p class="sub">Страница отправляет карточку в сервис, сервис — в модель. Файл распознаётся тем же кодом, что и в обычном извлечении. Доступна только с <code>localhost</code>. Используйте только вымышленные документы.</p>
+    </div>
+    <span class="tag">SANDBOX_MODE=1</span>
+  </header>
+
+  <div class="grid">
+    <form id="form" class="panel" autocomplete="off">
+      <label class="field">Максимум токенов
+        <input id="maxTokens" type="number" min="1" max="8192" step="1" value="4096">
+      </label>
+
+      <label class="field">Файл карточки
+        <input id="file" type="file" accept=".txt,.doc,.docx,.pdf,.png,.jpg,.jpeg">
+        <span id="fileInfo" class="hint">TXT, DOC, DOCX, PDF, PNG или JPEG до 8 МБ.</span>
+      </label>
+
+      <label class="field">Промпт
+        <textarea id="prompt" rows="14" spellcheck="false"></textarea>
+        <span class="hint">По умолчанию — первый промпт извлечения из <code>prompts/</code> для выбранного вида.</span>
+      </label>
+
+      <label class="field">Текст карточки или уточнение к файлу
+        <textarea id="text" rows="4" placeholder="Необязательно. Если файла нет, вставьте текст карточки."></textarea>
+      </label>
+
+      <label class="check">
+        <input id="schema" type="checkbox" checked>
+        Отправлять JSON-схему <code>contract_fields</code>
+      </label>
+
+      <div class="actions">
+        <button id="preview" type="button" class="secondary">Показать запрос</button>
+        <button id="submit" type="submit" disabled>Отправить в модель</button>
+        <span id="status" class="status" role="status"></span>
+      </div>
+    </form>
+
+    <section class="panel output">
+      <div class="output-head">
+        <h2>Ответ модели</h2>
+        <button id="copy" type="button" class="ghost" disabled>Копировать</button>
+      </div>
+      <pre id="result" class="result">Здесь появится содержимое ответа.</pre>
+      <details id="sentBox">
+        <summary>Текст, отправленный в модель</summary>
+        <pre id="sentText"></pre>
+      </details>
+      <details id="rawBox">
+        <summary>Полный ответ сервиса</summary>
+        <pre id="rawText"></pre>
+      </details>
+    </section>
+  </div>
+
+  <section class="panel preview">
+    <div class="output-head">
+      <h2>Запрос к модели</h2>
+      <span id="previewState" class="preview-state">Сначала извлеките текст.</span>
+    </div>
+    <pre id="requestPreview" class="result">Здесь появится полный запрос: system-промпт, текст документа, схема и параметры.</pre>
+  </section>
+</main>
+
+<script>
+const DEFAULTS = __DEFAULTS__;
+const $ = (id) => document.getElementById(id);
+const prompt = $("prompt");
+let documentText = null;
+
+prompt.value = DEFAULTS.prompt;
+localStorage.removeItem("contract-sandbox-token");
+
+prompt.addEventListener("input", renderPreview);
+$("maxTokens").addEventListener("input", renderPreview);
+$("schema").addEventListener("change", renderPreview);
+$("text").addEventListener("input", () => {
+  invalidatePreview("Текст изменён — извлеките его заново.");
+});
+$("file").addEventListener("change", () => {
+  const file = $("file").files[0];
+  $("fileInfo").textContent = file
+    ? `${file.name} · ${(file.size / 1024 / 1024).toFixed(2)} МБ`
+    : "TXT, DOC, DOCX, PDF, PNG или JPEG до 8 МБ.";
+  invalidatePreview("Файл изменён — извлеките текст.");
+});
+
+async function toBase64(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  const chunk = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
+  }
+  return btoa(binary);
+}
+
+function pretty(value) {
+  if (typeof value !== "string") return JSON.stringify(value, null, 2);
+  try {
+    return JSON.stringify(JSON.parse(value), null, 2);
+  } catch {
+    return value;
+  }
+}
+
+function setStatus(text, state) {
+  const status = $("status");
+  status.textContent = text;
+  status.className = "status" + (state ? " " + state : "");
+}
+
+function buildRequest() {
+  const request = {
+    model: DEFAULTS.model,
+    messages: [
+      { role: "system", content: prompt.value },
+      { role: "user", content: documentText ?? "" },
+    ],
+    max_tokens: Number($("maxTokens").value) || 4096,
+    temperature: 0,
+  };
+  if ($("schema").checked) {
+    request.response_format = {
+      type: "json_schema",
+      json_schema: { name: "contract_fields", strict: true, schema: DEFAULTS.schema },
+    };
+  }
+  return request;
+}
+
+function renderPreview() {
+  if (documentText === null) {
+    $("requestPreview").textContent = "Сначала извлеките текст документа.";
+    $("previewState").textContent = "Сначала извлеките текст.";
+    $("submit").disabled = true;
+    return;
+  }
+  $("requestPreview").textContent = JSON.stringify(buildRequest(), null, 2);
+  $("previewState").textContent = "Именно этот запрос уйдёт в модель.";
+  $("submit").disabled = false;
+}
+
+function invalidatePreview(message) {
+  documentText = null;
+  $("requestPreview").textContent = "Сначала извлеките текст документа.";
+  $("previewState").textContent = message;
+  $("submit").disabled = true;
+}
+
+async function extractDocumentText() {
+  const file = $("file").files[0];
+  const extra = $("text").value;
+  if (!file && !extra.trim()) {
+    setStatus("Выберите файл или вставьте текст карточки.", "error");
+    return;
+  }
+  if (!prompt.value.trim()) {
+    setStatus("Заполните промпт.", "error");
+    return;
+  }
+  const button = $("preview");
+  button.disabled = true;
+  setStatus("Извлечение текста…");
+  try {
+    let source;
+    if (file) {
+      source = { name: file.name, mime: file.type || "application/octet-stream", base64: await toBase64(file) };
+      if (extra) source.text = extra;
+    } else {
+      source = { text: extra };
+    }
+    const response = await fetch("/sandbox/extract", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    documentText = data.text || "";
+    renderPreview();
+    setStatus(`Текст извлечён: ${documentText.length} символов.`, "ok");
+  } catch (error) {
+    invalidatePreview("Извлечение не удалось.");
+    $("requestPreview").textContent = error.message;
+    setStatus(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+$("preview").addEventListener("click", extractDocumentText);
+
+$("form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (documentText === null) {
+    setStatus("Сначала нажмите «Показать запрос».", "error");
+    return;
+  }
+  if (!prompt.value.trim()) {
+    setStatus("Заполните промпт.", "error");
+    return;
+  }
+  const submit = $("submit");
+  submit.disabled = true;
+  setStatus("Отправка…");
+  $("result").textContent = "";
+  $("sentText").textContent = "";
+  $("rawText").textContent = "";
+  $("copy").disabled = true;
+
+  try {
+    const response = await fetch("/sandbox", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompt: prompt.value,
+        use_schema: $("schema").checked,
+        max_tokens: Number($("maxTokens").value) || 4096,
+        document_text: documentText,
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    show(data);
+  } catch (error) {
+    setStatus(error.message, "error");
+    $("result").textContent = error.message;
+  } finally {
+    submit.disabled = documentText === null;
+  }
+});
+
+function show(data) {
+  const body = data.response || {};
+  const choice = (body.choices || [])[0] || {};
+  const content = choice.message && choice.message.content;
+  const usage = body.usage;
+  const details = [body.model || data.model, `${(data.elapsed_ms / 1000).toFixed(1)} с`];
+  if (usage) details.push(`${usage.prompt_tokens ?? "?"} → ${usage.completion_tokens ?? "?"} токенов`);
+  if (choice.finish_reason) details.push(choice.finish_reason);
+  setStatus(details.filter(Boolean).join(" · "), "ok");
+  $("result").textContent = content != null ? pretty(content) : pretty(body);
+  $("sentText").textContent = data.text || "";
+  $("rawText").textContent = JSON.stringify(data, null, 2);
+  $("copy").disabled = false;
+}
+
+renderPreview();
+
+$("copy").addEventListener("click", async () => {
+  await navigator.clipboard.writeText($("result").textContent);
+  setStatus("Скопировано.", "ok");
+});
+</script>
+</body>
+</html>

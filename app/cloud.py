@@ -6,7 +6,7 @@ import subprocess
 from tempfile import TemporaryFile
 from time import monotonic
 
-from audit import cloud_event
+from .audit import cloud_event
 
 HOST = "https://ai.api.cloud.yandex.net"
 DEFAULT_MODEL = "aliceai-llm-flash"
